@@ -1,0 +1,21 @@
+post_install() {
+  echo "==> Reloading udev, D-Bus, and enabling colorful-ccd.service..."
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+  udevadm trigger >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reload dbus >/dev/null 2>&1 || true
+  modprobe colorful_clevo_acpi >/dev/null 2>&1 || true
+  modprobe uinput >/dev/null 2>&1 || true
+  systemctl enable --now colorful-ccd.service >/dev/null 2>&1 || true
+  echo "==> Done! Launch '七彩虹控制中心' from your app launcher or run: colorful-control-center"
+  echo "==> Tip: Run 'colorful-cc-probe' to verify ACPI CLV0001 / WMI / HID detection."
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  systemctl disable --now colorful-ccd.service >/dev/null 2>&1 || true
+  rmmod colorful_clevo_acpi >/dev/null 2>&1 || true
+}

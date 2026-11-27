@@ -1,0 +1,34 @@
+# Proprietary Windows reference dumps & local reverse-engineering scratch (NEVER distribute)
+win_ref/
+docs/re_notes/
+
+# Build artifacts
+target/
+gui/node_modules/
+gui/dist/
+gui/src-tauri/target/
+dist/
+driver/*.ko
+driver/*.o
+driver/*.mod
+driver/*.mod.c
+driver/*.mod.o
+driver/Module.symvers
+driver/modules.order
+driver/.*.cmd
+driver/.tmp_versions/
+
+# Tauri auto-generated capability schemas
+gui/src-tauri/gen/
+
+# Editor & OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Local AI assistant workspace metadata
+.agents/

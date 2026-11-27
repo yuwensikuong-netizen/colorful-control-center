@@ -1,0 +1,63 @@
+# Maintainer: yuwensikuong-netizen
+pkgname=colorful-control-center
+pkgver=1.1.1
+pkgrel=1
+pkgdesc="Colorful / Clevo Control Center 3.0 for Linux (DKMS driver + daemon + CLI + Tauri v2 GUI)"
+arch=('x86_64')
+url="https://github.com/yuwensikuong-netizen/colorful-control-center"
+license=('GPL-2.0-or-later')
+depends=('dkms' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'util-linux' 'systemd')
+makedepends=('rust' 'cargo' 'nodejs' 'npm' 'pkgconf')
+optdepends=(
+  'linux-headers: required to build colorful_clevo_acpi DKMS module'
+  'libnotify: desktop notifications for Fn OSD when minimized to tray'
+  'nvidia-utils: NVIDIA NVML telemetry and Dynamic Boost support'
+)
+install=colorful-control-center.install
+source=()
+
+build() {
+  local root_dir="${startdir}/../.."
+  cd "$root_dir"
+
+  # 1. Build Rust daemon & CLI
+  cargo build --release --workspace
+
+  # 2. Build Vue 3 frontend
+  cd "$root_dir/gui"
+  npm install --no-audit --no-fund
+  node node_modules/esbuild/install.js || true
+  npm run build
+
+  # 3. Build Tauri v2 GUI binary
+  cd "$root_dir/gui/src-tauri"
+  cargo build --release
+}
+
+package() {
+  local root_dir="${startdir}/../.."
+
+  # Binaries
+  install -Dm755 "$root_dir/target/release/colorful-ccd" "$pkgdir/usr/bin/colorful-ccd"
+  install -Dm755 "$root_dir/target/release/colorful-cc-ctl" "$pkgdir/usr/bin/colorful-cc-ctl"
+  install -Dm755 "$root_dir/gui/src-tauri/target/release/colorful-control-center" "$pkgdir/usr/bin/colorful-control-center"
+  install -Dm755 "$root_dir/scripts/probe-hardware.sh" "$pkgdir/usr/bin/colorful-cc-probe"
+
+  # DKMS kernel driver
+  local dkms_dir="$pkgdir/usr/src/colorful-clevo-acpi-1.0.0"
+  install -Dm644 "$root_dir/driver/colorful_clevo_acpi.c" "$dkms_dir/colorful_clevo_acpi.c"
+  install -Dm644 "$root_dir/driver/colorful_clevo_uapi.h" "$dkms_dir/colorful_clevo_uapi.h"
+  install -Dm644 "$root_dir/driver/Makefile" "$dkms_dir/Makefile"
+  install -Dm644 "$root_dir/driver/dkms.conf" "$dkms_dir/dkms.conf"
+
+  # System services, D-Bus, udev, desktop launcher
+  install -Dm644 "$root_dir/packaging/systemd/colorful-ccd.service" "$pkgdir/usr/lib/systemd/system/colorful-ccd.service"
+  install -Dm644 "$root_dir/packaging/dbus/com.colorful.ControlCenter.conf" "$pkgdir/usr/share/dbus-1/system.d/com.colorful.ControlCenter.conf"
+  install -Dm644 "$root_dir/packaging/udev/99-colorful-clevo.rules" "$pkgdir/usr/lib/udev/rules.d/99-colorful-clevo.rules"
+  install -Dm644 "$root_dir/packaging/desktop/colorful-control-center.desktop" "$pkgdir/usr/share/applications/colorful-control-center.desktop"
+  install -Dm644 "$root_dir/gui/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/colorful-control-center.png"
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/colorful-clevo.conf" <<EOF
+colorful_clevo_acpi
+uinput
+EOF
+}

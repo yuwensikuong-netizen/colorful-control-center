@@ -1,0 +1,5 @@
+# Colorful / Clevo ACPI & USB HID RGB udev rules
+KERNEL=="colorful_clevo", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8910", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8297", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="uinput", MODE="0660", GROUP="input"

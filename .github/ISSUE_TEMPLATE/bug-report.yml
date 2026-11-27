@@ -1,0 +1,32 @@
+name: 问题反馈 / Bug Report
+description: 报告运行异常、快捷键失效、驱动报错或界面问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: 机型、发行版与内核版本
+      placeholder: COLORFUL X15 AT 22 / Ubuntu 24.04 / Linux 6.8
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本或 Commit
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 描述你做了什么操作、实际现象以及预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志输出
+      description: 可运行 `journalctl -u colorful-ccd.service -n 80 --no-pager` 与 `dmesg | grep colorful_clevo`
+      render: bash

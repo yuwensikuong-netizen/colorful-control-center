@@ -1,0 +1,43 @@
+name: 新机型硬件适配反馈 / Hardware Support
+description: 提交七彩虹或蓝天 (Clevo) 模具笔记本的硬件探测信息，帮助扩展机型支持
+title: "[Hardware]: "
+labels: ["hardware-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提供新机型硬件信息！请先运行只读自检命令 `colorful-cc-probe`（或 `bash scripts/probe-hardware.sh`），它不会向主板 EC 写入任何数据。
+  - type: input
+    id: model
+    attributes:
+      label: 笔记本型号与 BIOS 版本
+      description: 例如 COLORFUL X15 AT 22 / BIOS 1.07.09TOYC9
+      placeholder: COLORFUL ...
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux 发行版、桌面环境与内核版本
+      description: 可运行 `uname -a` 查看内核版本
+      placeholder: Linux Mint 22.3 (Cinnamon X11) / Linux 7.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: "`colorful-cc-probe` 只读探测输出"
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: "`colorful-cc-ctl --json status` 摘要（可选）"
+      description: 若已安装驱动并运行守护进程，请贴出 capabilities 与异常字段
+      render: json
+  - type: textarea
+    id: notes
+    attributes:
+      label: 实测正常与异常的功能模块说明
+      placeholder: 例如：温度与风扇读取正常；键盘为三区 RGB 或不支持某功能...

@@ -1,0 +1,14 @@
+[Unit]
+Description=Colorful / Clevo Laptop Control Center Daemon
+After=multi-user.target dbus.service systemd-logind.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/colorful-ccd
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
