@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import type { EnergySaveProfile, FullControlCenterState, WriteVerifyResult } from '../api/ipc';
-import { ccApi } from '../api/ipc';
+import { ccApi, clampInt, formatError } from '../api/ipc';
 import DarkSelect from '../components/DarkSelect.vue';
 import type { DarkSelectOption } from '../components/DarkSelect.vue';
 
@@ -29,8 +29,60 @@ function cloneEnergyProfiles(list: EnergySaveProfile[]): EnergySaveProfile[] {
   }));
 }
 
-function formatErr(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+type EnergyNumericField =
+  | 'schedule1_start_hour'
+  | 'schedule1_end_hour'
+  | 'schedule2_start_hour'
+  | 'schedule2_end_hour'
+  | 'discharge_limit_pct'
+  | 'charge_limit_pct';
+
+const ENERGY_FIELD_BOUNDS: Record<EnergyNumericField, { min: number; max: number; fallback: number }> = {
+  schedule1_start_hour: { min: 0, max: 22, fallback: 9 },
+  schedule1_end_hour: { min: 1, max: 23, fallback: 18 },
+  schedule2_start_hour: { min: 0, max: 22, fallback: 19 },
+  schedule2_end_hour: { min: 1, max: 23, fallback: 22 },
+  discharge_limit_pct: { min: 20, max: 90, fallback: 40 },
+  charge_limit_pct: { min: 50, max: 100, fallback: 80 },
+};
+
+const ENERGY_NUMERIC_FIELDS: readonly EnergyNumericField[] = [
+  'schedule1_start_hour',
+  'schedule1_end_hour',
+  'schedule2_start_hour',
+  'schedule2_end_hour',
+  'discharge_limit_pct',
+  'charge_limit_pct',
+];
+
+function sanitizeEnergyProfile(p: EnergySaveProfile, baseline?: EnergySaveProfile): EnergySaveProfile {
+  const next: EnergySaveProfile = { ...p };
+  for (const field of ENERGY_NUMERIC_FIELDS) {
+    const b = ENERGY_FIELD_BOUNDS[field];
+    next[field] = clampInt(next[field], b.min, b.max, baseline?.[field] ?? b.fallback);
+  }
+  return next;
+}
+
+function energyProfilesEqual(a: EnergySaveProfile[], b: EnergySaveProfile[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((p, idx) => {
+    const q = b[idx];
+    return (
+      p.name === q.name &&
+      p.everyday === q.everyday &&
+      p.days_mask === q.days_mask &&
+      p.schedule1_enabled === q.schedule1_enabled &&
+      p.schedule1_start_hour === q.schedule1_start_hour &&
+      p.schedule1_end_hour === q.schedule1_end_hour &&
+      p.schedule2_enabled === q.schedule2_enabled &&
+      p.schedule2_start_hour === q.schedule2_start_hour &&
+      p.schedule2_end_hour === q.schedule2_end_hour &&
+      p.battery_auto === q.battery_auto &&
+      p.discharge_limit_pct === q.discharge_limit_pct &&
+      p.charge_limit_pct === q.charge_limit_pct
+    );
+  });
 }
 
 // Battery charge limits (instant apply)
@@ -188,7 +240,7 @@ async function applyLimits() {
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     limitsBusy.value = false;
   }
@@ -202,7 +254,7 @@ async function startRefresh() {
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     refreshBusy.value = false;
   }
@@ -216,7 +268,7 @@ async function stopRefresh() {
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     refreshBusy.value = false;
   }
@@ -229,27 +281,41 @@ const locked = ref(props.state.energy_save.locked);
 const powerPlan = ref(props.state.energy_save.power_plan);
 const activeIdx = ref(props.state.energy_save.active_profile_idx);
 const profiles = ref<EnergySaveProfile[]>(cloneEnergyProfiles(props.state.energy_save.profiles));
+const lastSyncedActiveIdx = ref(props.state.energy_save.active_profile_idx);
+const lastSyncedProfiles = ref<EnergySaveProfile[]>(cloneEnergyProfiles(props.state.energy_save.profiles));
+
+const isEnergyProfilesDirty = computed(
+  () =>
+    activeIdx.value !== lastSyncedActiveIdx.value ||
+    !energyProfilesEqual(profiles.value, lastSyncedProfiles.value),
+);
 
 watch(
-  () => props.state.energy_save.utility_running,
-  (v) => {
-    running.value = v;
-  }
-);
-watch(
-  () => props.state.energy_save.locked,
-  (v) => {
-    locked.value = v;
-  }
-);
-watch(
-  () => props.state.energy_save.power_plan,
-  (v) => {
-    powerPlan.value = v;
-  }
+  () => props.state.energy_save,
+  (es) => {
+    if (energyBusy.value) return;
+    running.value = es.utility_running;
+    locked.value = es.locked;
+    powerPlan.value = es.power_plan;
+    if (!isEnergyProfilesDirty.value) {
+      activeIdx.value = es.active_profile_idx;
+      profiles.value = cloneEnergyProfiles(es.profiles);
+      lastSyncedActiveIdx.value = es.active_profile_idx;
+      lastSyncedProfiles.value = cloneEnergyProfiles(es.profiles);
+    }
+  },
+  { deep: true }
 );
 
 const curProfile = computed(() => profiles.value[activeIdx.value] || profiles.value[0]);
+
+function clampProfileField(field: EnergyNumericField) {
+  const p = curProfile.value;
+  if (!p) return;
+  const b = ENERGY_FIELD_BOUNDS[field];
+  const baseline = lastSyncedProfiles.value[activeIdx.value]?.[field] ?? b.fallback;
+  p[field] = clampInt(p[field], b.min, b.max, baseline);
+}
 
 const sortedRefreshRates = computed(() => {
   const unique = Array.from(new Set(props.state.energy_save.available_refresh_rates_hz));
@@ -268,7 +334,7 @@ async function selectRefreshRate(hz: number) {
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     rateBusy.value = false;
   }
@@ -305,13 +371,27 @@ function toggleDay(bit: number) {
 async function saveAndApply(nextRunning?: boolean) {
   if (energyBusy.value) return;
   if (typeof nextRunning === 'boolean') running.value = nextRunning;
+  const sanitizedProfiles = profiles.value.map((p, idx) =>
+    sanitizeEnergyProfile(p, lastSyncedProfiles.value[idx] ?? p)
+  );
+  profiles.value = sanitizedProfiles;
   energyBusy.value = true;
   try {
-    const res = await ccApi.setEnergySaveConfig(running.value, locked.value, activeIdx.value, profiles.value, powerPlan.value);
+    const res = await ccApi.setEnergySaveConfig(
+      running.value,
+      locked.value,
+      activeIdx.value,
+      sanitizedProfiles,
+      powerPlan.value
+    );
+    if (res.ok) {
+      lastSyncedActiveIdx.value = activeIdx.value;
+      lastSyncedProfiles.value = cloneEnergyProfiles(sanitizedProfiles);
+    }
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     energyBusy.value = false;
   }
@@ -357,7 +437,12 @@ function selectPowerPlan(plan: 'power_saver' | 'balanced' | 'high_performance') 
             >/ {{ (state.battery.design_capacity_mwh / 1000).toFixed(1) }} Wh</span
           >
         </div>
-        <div class="card-sub" style="margin-top: 6px;">累计循环：{{ state.battery.cycle_count }} 次</div>
+        <div class="card-sub" style="margin-top: 6px;">
+          累计循环：{{ state.battery.cycle_count_known ? `${state.battery.cycle_count} 次` : '固件未提供' }}
+          <template v-if="state.battery.manufacture_date">
+            · 出厂：{{ state.battery.manufacture_date }}
+          </template>
+        </div>
       </div>
 
       <div class="card">
@@ -579,9 +664,9 @@ function selectPowerPlan(plan: 'power_saver' | 'balanced' | 'high_performance') 
             <span style="font-weight: 600;">时间段 1</span>
           </div>
           <div class="row">
-            <input type="number" min="0" max="22" v-model.number="curProfile.schedule1_start_hour" :disabled="locked || !curProfile.schedule1_enabled" style="width: 64px;" />
+            <input type="number" min="0" max="22" v-model.number="curProfile.schedule1_start_hour" :disabled="locked || !curProfile.schedule1_enabled" style="width: 64px;" @change="clampProfileField('schedule1_start_hour')" @blur="clampProfileField('schedule1_start_hour')" />
             <span>:00 —</span>
-            <input type="number" min="1" max="23" v-model.number="curProfile.schedule1_end_hour" :disabled="locked || !curProfile.schedule1_enabled" style="width: 64px;" />
+            <input type="number" min="1" max="23" v-model.number="curProfile.schedule1_end_hour" :disabled="locked || !curProfile.schedule1_enabled" style="width: 64px;" @change="clampProfileField('schedule1_end_hour')" @blur="clampProfileField('schedule1_end_hour')" />
             <span>:00</span>
           </div>
         </div>
@@ -594,9 +679,9 @@ function selectPowerPlan(plan: 'power_saver' | 'balanced' | 'high_performance') 
             <span style="font-weight: 600;">时间段 2</span>
           </div>
           <div class="row">
-            <input type="number" min="0" max="22" v-model.number="curProfile.schedule2_start_hour" :disabled="locked || !curProfile.schedule2_enabled" style="width: 64px;" />
+            <input type="number" min="0" max="22" v-model.number="curProfile.schedule2_start_hour" :disabled="locked || !curProfile.schedule2_enabled" style="width: 64px;" @change="clampProfileField('schedule2_start_hour')" @blur="clampProfileField('schedule2_start_hour')" />
             <span>:00 —</span>
-            <input type="number" min="1" max="23" v-model.number="curProfile.schedule2_end_hour" :disabled="locked || !curProfile.schedule2_enabled" style="width: 64px;" />
+            <input type="number" min="1" max="23" v-model.number="curProfile.schedule2_end_hour" :disabled="locked || !curProfile.schedule2_enabled" style="width: 64px;" @change="clampProfileField('schedule2_end_hour')" @blur="clampProfileField('schedule2_end_hour')" />
             <span>:00</span>
           </div>
         </div>
@@ -604,11 +689,11 @@ function selectPowerPlan(plan: 'power_saver' | 'balanced' | 'high_performance') 
         <div class="grid-2">
           <div>
             <div class="card-sub" style="margin-bottom: 4px;">放电停止下限 (%)</div>
-            <input type="number" min="20" max="90" v-model.number="curProfile.discharge_limit_pct" :disabled="locked" style="width: 100%;" />
+            <input type="number" min="20" max="90" v-model.number="curProfile.discharge_limit_pct" :disabled="locked" style="width: 100%;" @change="clampProfileField('discharge_limit_pct')" @blur="clampProfileField('discharge_limit_pct')" />
           </div>
           <div>
             <div class="card-sub" style="margin-bottom: 4px;">充电停止上限 (%)</div>
-            <input type="number" min="50" max="100" v-model.number="curProfile.charge_limit_pct" :disabled="locked" style="width: 100%;" />
+            <input type="number" min="50" max="100" v-model.number="curProfile.charge_limit_pct" :disabled="locked" style="width: 100%;" @change="clampProfileField('charge_limit_pct')" @blur="clampProfileField('charge_limit_pct')" />
           </div>
         </div>
 

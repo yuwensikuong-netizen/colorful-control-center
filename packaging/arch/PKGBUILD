@@ -1,12 +1,13 @@
 # Maintainer: yuwensikuong-netizen
 pkgname=colorful-control-center
-pkgver=1.1.1
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Colorful / Clevo Control Center 3.0 for Linux (DKMS driver + daemon + CLI + Tauri v2 GUI)"
 arch=('x86_64')
 url="https://github.com/yuwensikuong-netizen/colorful-control-center"
 license=('GPL-2.0-or-later')
-depends=('dkms' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'util-linux' 'systemd')
+# util-linux provides rfkill on Arch Linux
+depends=('dkms' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'util-linux' 'systemd' 'xorg-xrandr' 'xorg-xinput' 'kmod' 'polkit')
 makedepends=('rust' 'cargo' 'nodejs' 'npm' 'pkgconf')
 optdepends=(
   'linux-headers: required to build colorful_clevo_acpi DKMS module'
@@ -50,11 +51,13 @@ package() {
   install -Dm644 "$root_dir/driver/Makefile" "$dkms_dir/Makefile"
   install -Dm644 "$root_dir/driver/dkms.conf" "$dkms_dir/dkms.conf"
 
-  # System services, D-Bus, udev, desktop launcher
+  # System services, Polkit, D-Bus, udev, desktop launcher
   install -Dm644 "$root_dir/packaging/systemd/colorful-ccd.service" "$pkgdir/usr/lib/systemd/system/colorful-ccd.service"
+  install -Dm644 "$root_dir/packaging/polkit/com.colorful.controlcenter.policy" "$pkgdir/usr/share/polkit-1/actions/com.colorful.controlcenter.policy"
   install -Dm644 "$root_dir/packaging/dbus/com.colorful.ControlCenter.conf" "$pkgdir/usr/share/dbus-1/system.d/com.colorful.ControlCenter.conf"
   install -Dm644 "$root_dir/packaging/udev/99-colorful-clevo.rules" "$pkgdir/usr/lib/udev/rules.d/99-colorful-clevo.rules"
   install -Dm644 "$root_dir/packaging/desktop/colorful-control-center.desktop" "$pkgdir/usr/share/applications/colorful-control-center.desktop"
+  install -Dm644 "$root_dir/packaging/desktop/colorful-control-center-autostart.desktop" "$pkgdir/etc/xdg/autostart/colorful-control-center.desktop"
   install -Dm644 "$root_dir/gui/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/colorful-control-center.png"
   install -Dm644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/colorful-clevo.conf" <<EOF
 colorful_clevo_acpi

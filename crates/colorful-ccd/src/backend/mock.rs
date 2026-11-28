@@ -2,6 +2,7 @@
 //! hardware backend simulator used automatically when `/dev/colorful_clevo` is not present
 //! (e.g. cloud development, CI tests, or desktop preview).
 
+use crate::config::PersistedConfig;
 use cc_protocol::dchu::*;
 use cc_protocol::types::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,6 +63,46 @@ impl MockHardware {
             write_guard_active: false,
             write_guard_reason: String::new(),
             support_battery_refresh: true,
+            supported_mux_modes: vec![
+                GpuMuxMode::Integrated,
+                GpuMuxMode::Discrete,
+                GpuMuxMode::MsHybrid,
+                GpuMuxMode::Dds,
+            ],
+            support_silent_fan: true,
+            prime_profile: None,
+        }
+    }
+
+    pub fn mock_battery_state(&self, cfg: &PersistedConfig) -> BatteryState {
+        BatteryState {
+            present: true,
+            ac_online: !self.battery_ac_off,
+            status: if self.battery_ac_off {
+                "Discharging".into()
+            } else {
+                "Not charging".into()
+            },
+            capacity_pct: 80,
+            health_pct: 94,
+            design_capacity_mwh: 53_350,
+            full_charge_capacity_mwh: 50_150,
+            energy_now_mwh: 40_120,
+            voltage_mv: 15_400,
+            power_w: if self.battery_ac_off { 28.5 } else { 0.0 },
+            cycle_count: 68,
+            cycle_count_known: true,
+            manufacture_date: Some("2022-08-12".into()),
+            verdict: BatteryHealthVerdict::Healthy,
+            charge_limit_enabled: cfg.battery_charge_limit_enabled,
+            charge_mode: cfg.battery_charge_mode.clone(),
+            charge_start_pct: cfg.battery_charge_start_pct,
+            charge_stop_pct: cfg.battery_charge_stop_pct,
+            valid_start_steps: vec![40, 50, 60, 70, 80, 95],
+            valid_stop_steps: vec![60, 70, 80, 90, 100],
+            refresh_stage: BatteryRefreshStage::Idle,
+            refresh_elapsed_secs: 0,
+            last_refresh_date: cfg.battery_last_refresh_date.clone(),
         }
     }
 

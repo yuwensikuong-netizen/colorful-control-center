@@ -7,7 +7,7 @@ import type {
   FullControlCenterState,
   WriteVerifyResult,
 } from '../api/ipc';
-import { ccApi, FAN_MODE_LABELS, formatError } from '../api/ipc';
+import { ccApi, clampInt, FAN_MODE_LABELS, formatError } from '../api/ipc';
 import UnsavedBar from '../components/UnsavedBar.vue';
 
 const props = defineProps<{ state: FullControlCenterState }>();
@@ -62,10 +62,23 @@ function curvesEqual(a: FanCurve4, b: FanCurve4): boolean {
   );
 }
 
+function cloneAntiDust(cfg: AntiDustConfig): AntiDustConfig {
+  return { ...cfg };
+}
+
+function antiDustEditableEqual(a: AntiDustConfig, b: AntiDustConfig): boolean {
+  return a.run_on_resume === b.run_on_resume && a.day_mask === b.day_mask && a.hour === b.hour;
+}
+
 const selectedChannel = ref<FanChannel>('cpu');
 const draftCurves = ref<FanCurveSet>(cloneCurveSet(props.state.fan.curves));
 const draftOffset = ref<number>(props.state.fan.offset_pct);
-const draftAntiDust = ref<AntiDustConfig>({ ...props.state.fan.antidust });
+const draftAntiDust = ref<AntiDustConfig>(cloneAntiDust(props.state.fan.antidust));
+const lastSyncedAntiDust = ref<AntiDustConfig>(cloneAntiDust(props.state.fan.antidust));
+
+const isAntiDustDirty = computed(
+  () => !antiDustEditableEqual(draftAntiDust.value, lastSyncedAntiDust.value),
+);
 
 const modeBusy = ref(false);
 const savingCurve = ref(false);
@@ -114,8 +127,9 @@ watch(
 watch(
   () => props.state.fan.antidust,
   (v) => {
-    if (!scheduleSaving.value) {
-      draftAntiDust.value = { ...v };
+    if (!scheduleSaving.value && !isAntiDustDirty.value) {
+      draftAntiDust.value = cloneAntiDust(v);
+      lastSyncedAntiDust.value = cloneAntiDust(v);
     }
   },
   { deep: true },
@@ -125,17 +139,34 @@ onUnmounted(() => {
   emit('dirty-change', false);
 });
 
+const fanChannels = computed<{ key: FanChannel; label: string }[]>(() => {
+  const channels: { key: FanChannel; label: string }[] = [{ key: 'cpu', label: 'CPU 风扇' }];
+  if (props.state.capabilities.fan_count >= 2) {
+    channels.push({ key: 'gpu1', label: 'GPU 风扇' });
+  }
+  if (props.state.capabilities.fan_count >= 3) {
+    channels.push({ key: 'gpu2', label: 'GPU2 风扇' });
+  }
+  return channels;
+});
+
+watch(fanChannels, (list) => {
+  if (!list.some((c) => c.key === selectedChannel.value)) {
+    selectedChannel.value = 'cpu';
+  }
+});
+
 const activeCurve = computed<FanCurve4>(() => draftCurves.value[selectedChannel.value]);
 const liveTemp = computed(() =>
   selectedChannel.value === 'cpu'
     ? props.state.telemetry.cpu_temp_c
     : props.state.telemetry.gpu_temp_c,
 );
-const liveDuty = computed(() =>
-  selectedChannel.value === 'cpu'
-    ? props.state.telemetry.fan_cpu_duty_pct
-    : props.state.telemetry.fan_gpu1_duty_pct,
-);
+const liveDuty = computed(() => {
+  if (selectedChannel.value === 'cpu') return props.state.telemetry.fan_cpu_duty_pct;
+  if (selectedChannel.value === 'gpu2') return props.state.telemetry.fan_gpu2_duty_pct;
+  return props.state.telemetry.fan_gpu1_duty_pct;
+});
 
 const currentFanModeLabel = computed(() => FAN_MODE_LABELS[props.state.fan.mode]);
 
@@ -149,9 +180,12 @@ const ALL_FAN_MODES: readonly FanModeOption[] = [
 ];
 
 const fanModes = computed(() =>
-  props.state.capabilities.support_maxq
-    ? ALL_FAN_MODES
-    : ALL_FAN_MODES.filter((m) => m.id !== 5),
+  ALL_FAN_MODES.filter((m) => {
+    if (m.id === 3 && !props.state.capabilities.support_silent_fan) return false;
+    if (m.id === 5 && !props.state.capabilities.support_maxq) return false;
+    if (m.id === 6 && !props.state.capabilities.support_custom_fan) return false;
+    return true;
+  }),
 );
 
 const CURVE_TEMPLATES: readonly CurveTemplate[] = [
@@ -188,14 +222,15 @@ const clampedLiveTemp = computed(() => Math.max(30, Math.min(100, liveTemp.value
 
 function enforceMonotonic() {
   const c = draftCurves.value[selectedChannel.value];
+  const def = props.state.fan.curves[selectedChannel.value];
   const tMax2 = Math.min(85, c.t4 - 10);
   const tMax3 = Math.min(95, c.t4 - 5);
   const dMax2 = Math.min(96, c.d4 - 4);
   const dMax3 = Math.min(99, c.d4 - 1);
-  c.t2 = Math.max(c.t1 + 5, Math.min(tMax2, Math.round(c.t2)));
-  c.t3 = Math.max(c.t2 + 5, Math.min(tMax3, Math.round(c.t3)));
-  c.d2 = Math.max(c.d1 + 2, Math.min(dMax2, Math.round(c.d2)));
-  c.d3 = Math.max(c.d2 + 2, Math.min(dMax3, Math.round(c.d3)));
+  c.t2 = clampInt(c.t2, c.t1 + 5, tMax2, def.t2);
+  c.t3 = clampInt(c.t3, c.t2 + 5, tMax3, def.t3);
+  c.d2 = clampInt(c.d2, c.d1 + 2, dMax2, def.d2);
+  c.d3 = clampInt(c.d3, c.d2 + 2, dMax3, def.d3);
 }
 
 function pointerToSvg(e: PointerEvent): { x: number; y: number } | null {
@@ -288,6 +323,7 @@ async function applyFanMode(id: number) {
 
 async function saveCurve(): Promise<boolean> {
   if (savingCurve.value) return false;
+  enforceMonotonic();
   if (!isCurveDirty.value) return true;
   savingCurve.value = true;
   try {
@@ -321,6 +357,7 @@ defineExpose({
 async function commitOffset() {
   offsetDragging.value = false;
   if (offsetSaving.value) return;
+  draftOffset.value = clampInt(draftOffset.value, 0, 100, props.state.fan.offset_pct);
   offsetSaving.value = true;
   try {
     const res = await ccApi.setFanOffset(draftOffset.value);
@@ -332,6 +369,12 @@ async function commitOffset() {
   } finally {
     offsetSaving.value = false;
   }
+}
+
+function clampAntiDustHour(): number {
+  const safe = clampInt(draftAntiDust.value.hour, 0, 23, lastSyncedAntiDust.value.hour);
+  draftAntiDust.value.hour = safe;
+  return safe;
 }
 
 async function runAntiDust() {
@@ -350,9 +393,14 @@ async function runAntiDust() {
 
 async function saveAntiDustSchedule() {
   if (scheduleSaving.value) return;
+  clampAntiDustHour();
   scheduleSaving.value = true;
+  const payload = cloneAntiDust(draftAntiDust.value);
   try {
-    const res = await ccApi.setAntidustSchedule(draftAntiDust.value);
+    const res = await ccApi.setAntidustSchedule(payload);
+    if (res.ok) {
+      lastSyncedAntiDust.value = cloneAntiDust(payload);
+    }
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
@@ -377,8 +425,13 @@ function toggleDay(bit: number) {
         <div>
           <div class="card-title">散热模式</div>
           <div class="card-sub">
-            CPU {{ state.telemetry.fan_cpu_rpm }} RPM ({{ state.telemetry.fan_cpu_duty_pct }}%) ·
-            GPU {{ state.telemetry.fan_gpu1_rpm }} RPM ({{ state.telemetry.fan_gpu1_duty_pct }}%)
+            CPU {{ state.telemetry.fan_cpu_rpm }} RPM ({{ state.telemetry.fan_cpu_duty_pct }}%)
+            <template v-if="state.capabilities.fan_count >= 2">
+              · GPU {{ state.telemetry.fan_gpu1_rpm }} RPM ({{ state.telemetry.fan_gpu1_duty_pct }}%)
+            </template>
+            <template v-if="state.capabilities.fan_count >= 3">
+              · GPU2 {{ state.telemetry.fan_gpu2_rpm }} RPM ({{ state.telemetry.fan_gpu2_duty_pct }}%)
+            </template>
           </div>
         </div>
         <span class="badge accent">当前：{{ currentFanModeLabel }}</span>
@@ -400,8 +453,8 @@ function toggleDay(bit: number) {
     </div>
 
     <!-- Interactive Curve Editor + Side Controls -->
-    <div class="grid-2">
-      <div class="card">
+    <div :class="state.capabilities.support_custom_fan ? 'grid-2' : 'stack'">
+      <div v-if="state.capabilities.support_custom_fan" class="card">
         <div class="card-header">
           <div>
             <div class="card-title">自定义温控曲线</div>
@@ -409,20 +462,14 @@ function toggleDay(bit: number) {
           </div>
           <div class="row" style="gap: 6px;">
             <button
+              v-for="ch in fanChannels"
+              :key="ch.key"
               type="button"
               class="btn sm"
-              :class="{ primary: selectedChannel === 'cpu' }"
-              @click="selectedChannel = 'cpu'"
+              :class="{ primary: selectedChannel === ch.key }"
+              @click="selectedChannel = ch.key"
             >
-              CPU 风扇
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              :class="{ primary: selectedChannel === 'gpu1' }"
-              @click="selectedChannel = 'gpu1'"
-            >
-              GPU 风扇
+              {{ ch.label }}
             </button>
           </div>
         </div>
@@ -616,7 +663,7 @@ function toggleDay(bit: number) {
 
       <!-- Right Column: Fan Offset + Optional Anti-Dust -->
       <div class="stack">
-        <div class="card">
+        <div v-if="state.capabilities.support_fan_offset" class="card">
           <div class="card-header">
             <div>
               <div class="card-title">风扇转速全局偏移</div>
@@ -702,6 +749,8 @@ function toggleDay(bit: number) {
                   max="23"
                   v-model.number="draftAntiDust.hour"
                   style="width: 74px;"
+                  @change="clampAntiDustHour"
+                  @blur="clampAntiDustHour"
                 />
                 <button
                   type="button"

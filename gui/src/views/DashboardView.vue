@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
-import type { FullControlCenterState, SceneId, WriteVerifyResult } from '../api/ipc';
+import { computed, onMounted, ref, watch } from 'vue';
+import type { FullControlCenterState, GpuMuxMode, SceneId, WriteVerifyResult } from '../api/ipc';
 import {
   applyScene,
   ccApi,
+  clampInt,
   FAN_MODE_LABELS,
   formatError,
   GPU_MUX_LABELS,
+  isTauri,
   matchActiveScene,
   POWER_MODE_LABELS,
   SCENES,
@@ -22,14 +24,25 @@ const emit = defineEmits<{
 const busy = ref(false);
 const applyingSceneId = ref<SceneId | null>(null);
 const deviceBusy = ref(false);
+const clearingMuxError = ref(false);
 const showRebootNotice = ref(false);
 const draftBrightness = ref(props.state.devices.screen_brightness_pct);
 const brightnessDragging = ref(false);
+const autostartEnabled = ref(false);
+const autostartLoaded = ref(false);
+const autostartBusy = ref(false);
 
 watch(
   () => props.state.devices.screen_brightness_pct,
   (v) => {
     if (!brightnessDragging.value) draftBrightness.value = v;
+  },
+);
+
+watch(
+  () => props.state.pending_gpu_mux_mode,
+  (pending) => {
+    if (!pending) showRebootNotice.value = false;
   },
 );
 
@@ -42,7 +55,7 @@ interface PowerModeOption {
 
 interface MuxModeOption {
   id: number;
-  key: FullControlCenterState['gpu_mux_mode'];
+  key: GpuMuxMode;
   title: string;
   sub: string;
 }
@@ -55,10 +68,37 @@ const POWER_MODES: readonly PowerModeOption[] = [
 ];
 
 const MUX_MODES: readonly MuxModeOption[] = [
-  { id: 0, key: 'ms_hybrid', title: '混合输出', sub: '核显日常节能，独显按需加速渲染' },
-  { id: 1, key: 'discrete', title: '独显直连', sub: '画面直接由独显输出，降低延迟提升游戏帧率' },
-  { id: 2, key: 'integrated', title: '纯核显模式', sub: '关闭独显输出，获得更长离电续航（需机型支持）' },
+  { id: 3, key: 'ms_hybrid', title: '混合输出', sub: '核显日常节能，独显按需加速渲染' },
+  { id: 2, key: 'discrete', title: '独显直连', sub: '画面直接由独显输出，降低延迟提升游戏帧率' },
+  { id: 1, key: 'integrated', title: '纯核显模式', sub: '关闭独显输出，获得更长离电续航' },
+  { id: 4, key: 'dds', title: '动态混合 (DDS)', sub: '按负载动态切换输出通道，减少重启依赖' },
 ];
+
+function isMuxSupported(key: GpuMuxMode): boolean {
+  return (props.state.capabilities.supported_mux_modes ?? []).includes(key);
+}
+
+const availableMuxModes = computed(() => {
+  const supported = props.state.capabilities.supported_mux_modes ?? [];
+  return MUX_MODES.filter((mx) => supported.includes(mx.key));
+});
+
+const showMuxCard = computed(
+  () => props.state.capabilities.support_mux_switch && availableMuxModes.value.length > 1,
+);
+
+const primeConflictHint = computed(() => {
+  const prime = props.state.capabilities.prime_profile;
+  if (!prime) return null;
+  const target = props.state.pending_gpu_mux_mode ?? props.state.gpu_mux_mode;
+  if (prime === 'nvidia' && target === 'integrated') {
+    return '当前系统 PRIME 为 nvidia，切换至纯核显前请确认桌面图形栈兼容性';
+  }
+  if (prime === 'intel' && target === 'discrete') {
+    return '当前系统 PRIME 为 intel，切至独显直连后建议核对 prime-select 配置';
+  }
+  return null;
+});
 
 const activeSceneId = computed<SceneId | null>(() => matchActiveScene(props.state));
 
@@ -118,18 +158,34 @@ async function selectPower(id: number) {
   }
 }
 
-async function selectMux(id: number) {
-  if (busy.value || applyingSceneId.value !== null) return;
+async function selectMux(mx: MuxModeOption) {
+  if (busy.value || applyingSceneId.value !== null || !isMuxSupported(mx.key)) return;
   busy.value = true;
   try {
-    const res = await ccApi.setGpuMuxMode(id);
+    const res = await ccApi.setGpuMuxMode(mx.id);
     emit('status', res);
-    if (res.ok) showRebootNotice.value = true;
+    if (res.ok) {
+      showRebootNotice.value = mx.key !== props.state.gpu_mux_mode;
+    }
     emit('refresh');
   } catch (err: unknown) {
     emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     busy.value = false;
+  }
+}
+
+async function dismissMuxError() {
+  if (clearingMuxError.value) return;
+  clearingMuxError.value = true;
+  try {
+    const res = await ccApi.clearGpuMuxError();
+    emit('status', res);
+    emit('refresh');
+  } catch (err: unknown) {
+    emit('status', { ok: false, verified: false, message: formatError(err) });
+  } finally {
+    clearingMuxError.value = false;
   }
 }
 
@@ -151,8 +207,39 @@ async function toggleDevice(
   }
 }
 
+onMounted(async () => {
+  if (!isTauri()) return;
+  try {
+    autostartEnabled.value = await ccApi.getAutostartEnabled();
+    autostartLoaded.value = true;
+  } catch {
+    /* autostart switch stays hidden when the desktop shell cannot report it */
+  }
+});
+
+async function toggleAutostart() {
+  if (autostartBusy.value) return;
+  autostartBusy.value = true;
+  const next = !autostartEnabled.value;
+  try {
+    autostartEnabled.value = await ccApi.setAutostartEnabled(next);
+    emit('status', {
+      ok: true,
+      verified: true,
+      message: autostartEnabled.value
+        ? '已开启开机自启：下次登录后会静默驻留到系统托盘'
+        : '已关闭开机自启',
+    });
+  } catch (err: unknown) {
+    emit('status', { ok: false, verified: false, message: `开机自启设置失败：${formatError(err)}` });
+  } finally {
+    autostartBusy.value = false;
+  }
+}
+
 function commitBrightness() {
   brightnessDragging.value = false;
+  draftBrightness.value = clampInt(draftBrightness.value, 5, 100, props.state.devices.screen_brightness_pct);
   void toggleDevice('screen_brightness_pct', draftBrightness.value);
 }
 </script>
@@ -162,6 +249,22 @@ function commitBrightness() {
     <!-- Safety Guard Alert -->
     <div v-if="state.capabilities.write_guard_active" class="callout warn">
       <strong>只读保护已启用：</strong>{{ state.capabilities.write_guard_reason }}
+    </div>
+
+    <!-- GPU MUX Error Banner (kept outside MUX card so PCI-fallback hidden card still surfaces errors) -->
+    <div v-if="state.gpu_mux_error" class="callout danger row-between" style="gap: 10px;">
+      <div>
+        <strong>上次显卡输出模式切换未生效：</strong>{{ state.gpu_mux_error }}
+      </div>
+      <button
+        type="button"
+        class="btn sm danger"
+        style="flex-shrink: 0; white-space: nowrap;"
+        :disabled="clearingMuxError"
+        @click="dismissMuxError"
+      >
+        {{ clearingMuxError ? '清除中...' : '知道了 / 清除提示' }}
+      </button>
     </div>
 
     <!-- Top 4 One-Click Scene Cards -->
@@ -301,15 +404,21 @@ function commitBrightness() {
     </div>
 
     <!-- GPU Output Mode + Quick Device Switches -->
-    <div class="grid-2">
-      <div class="card">
+    <div :class="showMuxCard ? 'grid-2' : 'stack'">
+      <div v-if="showMuxCard" class="card">
         <div class="card-header">
           <div>
             <div class="card-title">显卡输出模式</div>
             <div class="card-sub">切换画面输出通道，更改将在下次重启后生效</div>
           </div>
-          <span v-if="pendingMuxLabel" class="badge warn">重启后切为{{ pendingMuxLabel }}</span>
+          <span
+            v-if="pendingMuxLabel && state.pending_gpu_mux_mode !== state.gpu_mux_mode"
+            class="badge warn"
+          >
+            重启后切为{{ pendingMuxLabel }}
+          </span>
         </div>
+
         <div class="stack" style="gap: 8px;">
           <button
             v-for="mx in MUX_MODES"
@@ -317,15 +426,33 @@ function commitBrightness() {
             type="button"
             class="seg-btn"
             :class="{ active: state.gpu_mux_mode === mx.key }"
-            :disabled="busy || applyingSceneId !== null"
-            @click="selectMux(mx.id)"
+            :disabled="busy || applyingSceneId !== null || !isMuxSupported(mx.key)"
+            @click="selectMux(mx)"
           >
-            <span class="seg-btn-title">{{ mx.title }}</span>
-            <span class="seg-btn-desc">{{ mx.sub }}</span>
+            <div class="row-between" style="width: 100%;">
+              <span class="seg-btn-title">{{ mx.title }}</span>
+              <span v-if="state.gpu_mux_mode === mx.key" class="badge accent">当前生效</span>
+              <span
+                v-else-if="state.pending_gpu_mux_mode === mx.key"
+                class="badge warn"
+              >
+                重启后生效
+              </span>
+              <span v-else-if="!isMuxSupported(mx.key)" class="badge">固件不支持</span>
+            </div>
+            <span class="seg-btn-desc">
+              {{ isMuxSupported(mx.key) ? mx.sub : '当前机型固件（BIOS / ACPI）不支持此输出模式' }}
+            </span>
           </button>
         </div>
-        <div v-if="showRebootNotice || state.pending_gpu_mux_mode" class="callout warn" style="margin-top: 12px;">
+
+        <div v-if="state.pending_gpu_mux_mode || showRebootNotice" class="callout warn" style="margin-top: 12px;">
           显卡输出模式已保存，不会强制重启。请保存手头工作后自行重启电脑以生效。
+        </div>
+
+        <div v-if="state.capabilities.prime_profile" class="callout" style="margin-top: 10px;">
+          当前 Linux 图形栈模式（PRIME）：<code>{{ state.capabilities.prime_profile }}</code>
+          <template v-if="primeConflictHint"> · {{ primeConflictHint }}</template>
         </div>
       </div>
 
@@ -422,6 +549,33 @@ function commitBrightness() {
             >
               <span class="switch-knob"></span>
             </button>
+          </div>
+
+          <div v-if="autostartLoaded" class="row-between">
+            <div>
+              <div style="font-weight: 600;">开机自启并驻留托盘</div>
+              <div class="card-sub">登录桌面后静默启动到系统托盘，不弹出主窗口</div>
+            </div>
+            <button
+              type="button"
+              class="switch"
+              :class="{ on: autostartEnabled }"
+              :disabled="autostartBusy"
+              :aria-pressed="autostartEnabled"
+              @click="toggleAutostart"
+            >
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border-hairline);">
+            <div>
+              <div style="font-weight: 600;">Fn 功能键锁定状态</div>
+              <div class="card-sub">由硬件快捷键 Fn + Esc 切换并同步自固件事件</div>
+            </div>
+            <span class="badge" :class="state.devices.fn_lock_enabled ? 'accent' : ''">
+              {{ state.devices.fn_lock_enabled ? '已锁定 (功能键优先)' : '未锁定 (标准 F1–F12)' }}
+            </span>
           </div>
         </div>
       </div>

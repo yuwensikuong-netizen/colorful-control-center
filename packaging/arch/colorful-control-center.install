@@ -1,21 +1,33 @@
 post_install() {
-  echo "==> Reloading udev, D-Bus, and enabling colorful-ccd.service..."
+  echo "==> Reloading udev, D-Bus, Polkit, and enabling colorful-ccd.service..."
+  if [ -f /etc/systemd/system/colorful-ccd.service ] && [ ! -L /etc/systemd/system/colorful-ccd.service ]; then
+    rm -f /etc/systemd/system/colorful-ccd.service
+  fi
   udevadm control --reload-rules >/dev/null 2>&1 || true
   udevadm trigger >/dev/null 2>&1 || true
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl reload dbus >/dev/null 2>&1 || true
+  systemctl reload polkit >/dev/null 2>&1 || true
   modprobe colorful_clevo_acpi >/dev/null 2>&1 || true
   modprobe uinput >/dev/null 2>&1 || true
+  systemctl reenable colorful-ccd.service >/dev/null 2>&1 || true
   systemctl enable --now colorful-ccd.service >/dev/null 2>&1 || true
   echo "==> Done! Launch '七彩虹控制中心' from your app launcher or run: colorful-control-center"
   echo "==> Tip: Run 'colorful-cc-probe' to verify ACPI CLV0001 / WMI / HID detection."
 }
 
 post_upgrade() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -f '(^|/)colorful-control-center([[:space:]]|$)' >/dev/null 2>&1 || true
+  fi
   post_install
+  systemctl restart colorful-ccd.service >/dev/null 2>&1 || true
 }
 
 pre_remove() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -f '(^|/)colorful-control-center([[:space:]]|$)' >/dev/null 2>&1 || true
+  fi
   systemctl disable --now colorful-ccd.service >/dev/null 2>&1 || true
   rmmod colorful_clevo_acpi >/dev/null 2>&1 || true
 }

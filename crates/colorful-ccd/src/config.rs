@@ -7,6 +7,12 @@ use tracing::{info, warn};
 pub struct PersistedConfig {
     pub power_mode: PowerMode,
     pub gpu_mux_mode: GpuMuxMode,
+    #[serde(default)]
+    pub pending_gpu_mux_mode: Option<GpuMuxMode>,
+    #[serde(default)]
+    pub pending_gpu_mux_boot_id: Option<String>,
+    #[serde(default)]
+    pub last_gpu_mux_error: Option<String>,
     pub skin_color_idx: u8,
     pub language: String,
     pub devices: DeviceToggles,
@@ -30,6 +36,10 @@ pub struct PersistedConfig {
     pub cpu_pl1_w: Option<u32>,
     pub cpu_pl2_w: Option<u32>,
     pub cpu_tau_s: Option<u32>,
+    #[serde(default)]
+    pub cpu_freq_limit_mhz: Option<u32>,
+    #[serde(default)]
+    pub cpu_custom_applied: bool,
     pub cpu_turbo_enabled: bool,
     pub cpu_epp: String,
     pub cpu_risk_acknowledged: bool,
@@ -43,6 +53,9 @@ impl Default for PersistedConfig {
         Self {
             power_mode: PowerMode::Entertainment,
             gpu_mux_mode: GpuMuxMode::MsHybrid,
+            pending_gpu_mux_mode: None,
+            pending_gpu_mux_boot_id: None,
+            last_gpu_mux_error: None,
             skin_color_idx: 2, // Default Colorful Magenta/Blue from oem.ini
             language: "zh-CN".into(),
             devices: DeviceToggles::default(),
@@ -66,6 +79,8 @@ impl Default for PersistedConfig {
             cpu_pl1_w: None,
             cpu_pl2_w: None,
             cpu_tau_s: None,
+            cpu_freq_limit_mhz: None,
+            cpu_custom_applied: false,
             cpu_turbo_enabled: true,
             cpu_epp: "balance_performance".into(),
             cpu_risk_acknowledged: false,
@@ -111,4 +126,30 @@ pub fn save_config(path: &Path, cfg: &PersistedConfig) -> anyhow::Result<()> {
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_v112_config_deserializes_cleanly_with_defaults() {
+        // Legacy JSON missing v1.2.0 fields (pending_gpu_mux_mode, boot_id, error, cpu_freq_limit_mhz, cpu_custom_applied)
+        let mut v = serde_json::to_value(PersistedConfig::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("pending_gpu_mux_mode");
+        obj.remove("pending_gpu_mux_boot_id");
+        obj.remove("last_gpu_mux_error");
+        obj.remove("cpu_freq_limit_mhz");
+        obj.remove("cpu_custom_applied");
+        obj.insert("gpu_mux_mode".into(), serde_json::json!("discrete"));
+
+        let parsed: PersistedConfig = serde_json::from_value(v).expect("legacy config must deserialize");
+        assert_eq!(parsed.gpu_mux_mode, GpuMuxMode::Discrete);
+        assert_eq!(parsed.pending_gpu_mux_mode, None);
+        assert_eq!(parsed.pending_gpu_mux_boot_id, None);
+        assert_eq!(parsed.last_gpu_mux_error, None);
+        assert_eq!(parsed.cpu_freq_limit_mhz, None);
+        assert!(!parsed.cpu_custom_applied);
+    }
 }

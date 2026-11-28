@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>Colorful Control Center</vendor>
+  <vendor_url>https://github.com/yuwensikuong-netizen/colorful-control-center</vendor_url>
+
+  <action id="com.colorful.controlcenter.manage">
+    <description>Manage Colorful laptop hardware settings</description>
+    <description xml:lang="zh_CN">管理七彩虹笔记本常规硬件设置</description>
+    <message>Authentication is required to modify laptop power, fan, keyboard LED, battery, or device settings</message>
+    <message xml:lang="zh_CN">修改笔记本电源模式、风扇、键盘灯效、电池限充或设备开关需要身份验证</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="com.colorful.controlcenter.overclock">
+    <description>Modify high-risk overclocking, GPU MUX, or Flexikey settings</description>
+    <description xml:lang="zh_CN">修改高危超频、显卡 MUX 切换或 Flexikey 改键宏设置</description>
+    <message>Authentication is required to adjust CPU/GPU overclocking, GPU MUX mode, or Flexikey mappings</message>
+    <message xml:lang="zh_CN">调整 CPU/GPU 超频、显卡直连模式或 Flexikey 改键配置需要身份验证</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

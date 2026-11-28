@@ -9,7 +9,7 @@ import type {
   OsdEvent,
   WriteVerifyResult,
 } from '../api/ipc';
-import { ccApi } from '../api/ipc';
+import { ccApi, clampInt, formatError } from '../api/ipc';
 import DarkSelect from '../components/DarkSelect.vue';
 import type { DarkSelectGroup, DarkSelectOption } from '../components/DarkSelect.vue';
 
@@ -20,10 +20,6 @@ const emit = defineEmits<{
   (e: 'refresh'): void;
   (e: 'dirty-change', dirty: boolean): void;
 }>();
-
-function formatErr(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 function cloneAction(action: KeyAction): KeyAction {
   switch (action.kind) {
@@ -136,12 +132,13 @@ const fnShortcuts = [
 
 async function saveOsdSettings() {
   osdBusy.value = true;
+  osdDuration.value = clampInt(osdDuration.value, 800, 4500, props.state.fn_osd.osd_duration_ms);
   try {
     await ccApi.setFnOsdConfig(osdEnabled.value, osdDuration.value, osdPos.value);
     emit('status', { ok: true, verified: true, message: 'Fn 快捷键与屏幕提示设置已生效' });
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     osdBusy.value = false;
   }
@@ -156,7 +153,7 @@ async function testHotkey(eventId: number) {
     emit('status', { ok: true, verified: true, message: `已预览快捷键提示：${ev.title}` });
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     testingEventId.value = null;
   }
@@ -323,7 +320,7 @@ async function persistFlexikey() {
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     flexiBusy.value = false;
   }
@@ -395,7 +392,7 @@ async function clickKey(k: string) {
       await ccApi.simulateFlexikeyHit(k);
       emit('refresh');
     } catch (err: unknown) {
-      emit('status', { ok: false, verified: false, message: formatErr(err) });
+      emit('status', { ok: false, verified: false, message: formatError(err) });
     }
   }
 }
@@ -411,7 +408,7 @@ async function resetHeatmap() {
     emit('status', { ok: true, verified: true, message: '按键热力图统计已清零' });
     emit('refresh');
   } catch (err: unknown) {
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   }
 }
 </script>

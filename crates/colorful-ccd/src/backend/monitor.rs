@@ -265,6 +265,7 @@ impl LinuxMonitor {
                 let cyc = read_u32("cycle_count");
                 if cyc > 0 {
                     base.cycle_count = cyc;
+                    base.cycle_count_known = true;
                 }
 
                 if base.design_capacity_mwh > 0 && base.full_charge_capacity_mwh > 0 {
@@ -281,6 +282,10 @@ impl LinuxMonitor {
                     };
                 }
             }
+        }
+        if !found_bat {
+            base.present = false;
+            base.verdict = BatteryHealthVerdict::NoBattery;
         }
         found_bat
     }

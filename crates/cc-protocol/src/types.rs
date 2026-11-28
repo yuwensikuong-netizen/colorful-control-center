@@ -45,18 +45,29 @@ impl PowerMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuMuxMode {
-    MsHybrid = 0,
-    Discrete = 1,
-    Integrated = 2,
+    Integrated = 1,
+    Discrete = 2,
+    MsHybrid = 3,
+    Dds = 4,
 }
 
 impl GpuMuxMode {
-    pub fn from_u8(v: u8) -> Self {
+    pub const fn to_bios_code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_bios_code(v: u8) -> Option<Self> {
         match v {
-            1 => Self::Discrete,
-            2 => Self::Integrated,
-            _ => Self::MsHybrid,
+            1 => Some(Self::Integrated),
+            2 => Some(Self::Discrete),
+            3 => Some(Self::MsHybrid),
+            4 => Some(Self::Dds),
+            _ => None,
         }
+    }
+
+    pub const fn try_from_u8(v: u8) -> Option<Self> {
+        Self::from_bios_code(v)
     }
 }
 
@@ -107,6 +118,12 @@ pub struct HardwareCapabilities {
     pub write_guard_reason: String,
     #[serde(default)]
     pub support_battery_refresh: bool,
+    #[serde(default)]
+    pub supported_mux_modes: Vec<GpuMuxMode>,
+    #[serde(default)]
+    pub support_silent_fan: bool,
+    #[serde(default)]
+    pub prime_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,6 +481,10 @@ pub struct BatteryState {
     pub voltage_mv: u32,
     pub power_w: f32,
     pub cycle_count: u32,
+    #[serde(default)]
+    pub cycle_count_known: bool,
+    #[serde(default)]
+    pub manufacture_date: Option<String>,
     pub verdict: BatteryHealthVerdict,
     pub charge_limit_enabled: bool,
     pub charge_mode: String, // "full", "balanced", "stationary", "custom"
@@ -479,18 +500,20 @@ pub struct BatteryState {
 impl Default for BatteryState {
     fn default() -> Self {
         Self {
-            present: true,
-            ac_online: true,
-            status: "Not charging".into(),
-            capacity_pct: 80,
-            health_pct: 94,
-            design_capacity_mwh: 53350,
-            full_charge_capacity_mwh: 50150,
-            energy_now_mwh: 40120,
-            voltage_mv: 15400,
+            present: false,
+            ac_online: false,
+            status: "Unknown".into(),
+            capacity_pct: 0,
+            health_pct: 0,
+            design_capacity_mwh: 0,
+            full_charge_capacity_mwh: 0,
+            energy_now_mwh: 0,
+            voltage_mv: 0,
             power_w: 0.0,
-            cycle_count: 68,
-            verdict: BatteryHealthVerdict::Healthy,
+            cycle_count: 0,
+            cycle_count_known: false,
+            manufacture_date: None,
+            verdict: BatteryHealthVerdict::NoBattery,
             charge_limit_enabled: true,
             charge_mode: "balanced".into(),
             charge_start_pct: 70,
@@ -783,33 +806,33 @@ pub struct GpuOcState {
 impl Default for GpuOcState {
     fn default() -> Self {
         Self {
-            detected: true,
-            gpu_name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
-            driver_version: "560.35.03".into(),
-            vbios_version: "94.06.2E.00.81".into(),
-            pstate: "P8".into(),
-            core_clock_mhz: 210,
-            vram_clock_mhz: 405,
-            base_clock_mhz: 1282,
-            boost_clock_mhz: 1702,
-            temp_c: 44,
-            max_temp_c: 87,
-            util_pct: 5,
-            power_w: 11.4,
-            default_power_limit_w: 115.0,
-            current_power_limit_w: 130.0,
-            max_power_limit_w: 130.0,
+            detected: false,
+            gpu_name: String::new(),
+            driver_version: String::new(),
+            vbios_version: String::new(),
+            pstate: String::new(),
+            core_clock_mhz: 0,
+            vram_clock_mhz: 0,
+            base_clock_mhz: 0,
+            boost_clock_mhz: 0,
+            temp_c: 0,
+            max_temp_c: 0,
+            util_pct: 0,
+            power_w: 0.0,
+            default_power_limit_w: 0.0,
+            current_power_limit_w: 0.0,
+            max_power_limit_w: 0.0,
             core_offset_mhz: 0,
             vram_offset_mhz: 0,
             core_offset_min_mhz: -200,
             core_offset_max_mhz: 200,
             vram_offset_min_mhz: -500,
             vram_offset_max_mhz: 1000,
-            oc_supported: true,
-            oc_backend: "mock".into(),
-            dynamic_boost_supported: true,
-            nvidia_powerd_active: true,
-            nvidia_dbus_installed: true,
+            oc_supported: false,
+            oc_backend: "unavailable".into(),
+            dynamic_boost_supported: false,
+            nvidia_powerd_active: false,
+            nvidia_dbus_installed: false,
             risk_acknowledged: false,
         }
     }
@@ -826,6 +849,8 @@ pub struct FullControlCenterState {
     pub power_mode: PowerMode,
     pub gpu_mux_mode: GpuMuxMode,
     pub pending_gpu_mux_mode: Option<GpuMuxMode>,
+    #[serde(default)]
+    pub gpu_mux_error: Option<String>,
     pub skin_color_idx: u8, // 1..10 matching oem.ini CustomSkinColor
     pub language: String,   // "zh-CN" | "en-US"
     pub devices: DeviceToggles,

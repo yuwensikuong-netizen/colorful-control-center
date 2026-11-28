@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { FullControlCenterState, KeyboardLedState, LedProfile, RgbColor, WriteVerifyResult } from '../api/ipc';
-import { ccApi } from '../api/ipc';
+import { ccApi, clampInt, formatError } from '../api/ipc';
 
 const props = defineProps<{ state: FullControlCenterState }>();
 const emit = defineEmits<{
@@ -72,8 +72,29 @@ function cloneLedState(s: KeyboardLedState): KeyboardLedState {
   };
 }
 
-function formatErr(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+function clampSleepTimer(): number {
+  const fallback = clampInt(props.state.keyboard_led.sleep_timer_secs, 15, 3600, 300);
+  const safe = clampInt(draft.value.sleep_timer_secs, 15, 3600, fallback);
+  draft.value.sleep_timer_secs = safe;
+  return safe;
+}
+
+function onSleepTimerBlur() {
+  clampSleepTimer();
+  if (JSON.stringify(draft.value) === lastSynced) {
+    dirty.value = false;
+    liveSaved.value = true;
+  }
+}
+
+function onSleepTimerChange() {
+  clampSleepTimer();
+  scheduleApplyLed();
+}
+
+function clampBrightnessAndSpeed() {
+  draft.value.brightness = clampInt(draft.value.brightness, 0, 4, props.state.keyboard_led.brightness);
+  draft.value.speed = clampInt(draft.value.speed, 1, 10, props.state.keyboard_led.speed);
 }
 
 type ZoneKey = 'left' | 'mid' | 'right' | 'logo' | 'lightbar';
@@ -194,6 +215,46 @@ const currentZoneColor = computed({
 
 function pickPreset(c: RgbColor) {
   currentZoneColor.value = rgbHex(c);
+}
+
+const colorPickerOpen = ref(false);
+const hexInput = ref(currentZoneColor.value.toUpperCase());
+
+watch(
+  currentZoneColor,
+  (val) => {
+    hexInput.value = val.toUpperCase();
+  },
+  { immediate: true }
+);
+
+const currentZoneRgb = computed<RgbColor>(() => {
+  if (activeZone.value === 'lightbar') return draft.value.lightbar.color;
+  return draft.value[activeZone.value];
+});
+
+function applyHexInput(commit = false) {
+  const raw = hexInput.value.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(raw)) {
+    const normalized = `#${raw.toUpperCase()}`;
+    hexInput.value = normalized;
+    if (normalized !== currentZoneColor.value.toUpperCase()) {
+      currentZoneColor.value = normalized;
+    }
+  } else if (commit) {
+    hexInput.value = currentZoneColor.value.toUpperCase();
+  }
+}
+
+function setZoneChannel(ch: 'r' | 'g' | 'b', rawVal: unknown) {
+  const cur = currentZoneRgb.value;
+  const next: RgbColor = {
+    r: cur.r,
+    g: cur.g,
+    b: cur.b,
+    [ch]: clampInt(rawVal, 0, 255, cur[ch]),
+  };
+  currentZoneColor.value = rgbHex(next);
 }
 
 const ANIMATED_EFFECTS: readonly string[] = ['breath', 'cycle', 'wave', 'dance', 'tempo', 'flash', 'random'];
@@ -343,9 +404,16 @@ async function applyLed(silent = false) {
     debounceTimer = null;
   }
   applying.value = true;
-  const sent = JSON.stringify(draft.value);
+  const sleepFallback = clampInt(props.state.keyboard_led.sleep_timer_secs, 15, 3600, 300);
+  const safeState: KeyboardLedState = {
+    ...cloneLedState(draft.value),
+    brightness: clampInt(draft.value.brightness, 0, 4, props.state.keyboard_led.brightness),
+    speed: clampInt(draft.value.speed, 1, 10, props.state.keyboard_led.speed),
+    sleep_timer_secs: clampInt(draft.value.sleep_timer_secs, 15, 3600, sleepFallback),
+  };
+  const sent = JSON.stringify(safeState);
   try {
-    const res = await ccApi.setKeyboardLed(draft.value);
+    const res = await ccApi.setKeyboardLed(safeState);
     if (res.ok) {
       dirty.value = false;
       liveSaved.value = true;
@@ -358,7 +426,7 @@ async function applyLed(silent = false) {
     emit('refresh');
   } catch (err: unknown) {
     applyFailed.value = true;
-    emit('status', { ok: false, verified: false, message: formatErr(err) });
+    emit('status', { ok: false, verified: false, message: formatError(err) });
   } finally {
     applying.value = false;
   }
@@ -385,6 +453,9 @@ function selectEffect(effectKey: string) {
 
 function toggleSleepTimer() {
   draft.value.sleep_timer_enabled = !draft.value.sleep_timer_enabled;
+  if (!draft.value.sleep_timer_enabled) {
+    clampSleepTimer();
+  }
   scheduleApplyLed();
 }
 
@@ -396,6 +467,7 @@ function toggleBootEffect() {
 async function saveProfile() {
   const name = profileName.value.trim();
   if (!name || applying.value) return;
+  clampBrightnessAndSpeed();
   draft.value.saved_profiles.push({
     name,
     effect: draft.value.effect,
@@ -539,21 +611,83 @@ onUnmounted(() => {
           当前为自动变色灯效，颜色由灯效自己决定；切回「静态常亮 / 呼吸 / 节奏律动 / 闪光脉冲」时才会使用下方自选颜色。
         </div>
 
-        <!-- Color picker + 9 palette swatches -->
+        <!-- Custom dark color picker + 9 palette swatches -->
         <div class="row-between">
           <div class="row">
-            <input type="color" v-model="currentZoneColor" class="color-picker" />
-            <span class="badge">{{ currentZoneColor.toUpperCase() }}</span>
+            <button
+              type="button"
+              class="dark-color-trigger"
+              :aria-expanded="colorPickerOpen"
+              @click="colorPickerOpen = !colorPickerOpen"
+            >
+              <span class="dark-color-swatch" :style="{ background: currentZoneColor }"></span>
+              <span class="dark-color-hex">{{ currentZoneColor.toUpperCase() }}</span>
+              <span class="dark-color-caret">{{ colorPickerOpen ? '收起' : '自定义' }}</span>
+            </button>
           </div>
           <div class="row" style="gap: 6px;">
             <button
               v-for="(sw, idx) in presets"
               :key="idx"
+              type="button"
               class="skin-dot"
               style="width: 22px; height: 22px;"
               :style="{ background: rgbHex(sw) }"
               @click="pickPreset(sw)"
             ></button>
+          </div>
+        </div>
+
+        <div v-if="colorPickerOpen" class="dark-color-panel stack">
+          <div class="row-between">
+            <span class="card-sub">十六进制色值 (#RRGGBB)</span>
+            <input
+              type="text"
+              v-model="hexInput"
+              maxlength="7"
+              spellcheck="false"
+              placeholder="#00A8FF"
+              class="dark-color-hex-input"
+              @input="applyHexInput(false)"
+              @blur="applyHexInput(true)"
+              @keyup.enter="applyHexInput(true)"
+            />
+          </div>
+          <div class="dark-color-rgb-row">
+            <span class="badge" style="color: #f87171;">R</span>
+            <input
+              type="range"
+              min="0"
+              max="255"
+              step="1"
+              :value="currentZoneRgb.r"
+              @input="setZoneChannel('r', ($event.target as HTMLInputElement).value)"
+            />
+            <span class="badge" style="min-width: 42px; justify-content: center;">{{ currentZoneRgb.r }}</span>
+          </div>
+          <div class="dark-color-rgb-row">
+            <span class="badge" style="color: #4ade80;">G</span>
+            <input
+              type="range"
+              min="0"
+              max="255"
+              step="1"
+              :value="currentZoneRgb.g"
+              @input="setZoneChannel('g', ($event.target as HTMLInputElement).value)"
+            />
+            <span class="badge" style="min-width: 42px; justify-content: center;">{{ currentZoneRgb.g }}</span>
+          </div>
+          <div class="dark-color-rgb-row">
+            <span class="badge" style="color: #60a5fa;">B</span>
+            <input
+              type="range"
+              min="0"
+              max="255"
+              step="1"
+              :value="currentZoneRgb.b"
+              @input="setZoneChannel('b', ($event.target as HTMLInputElement).value)"
+            />
+            <span class="badge" style="min-width: 42px; justify-content: center;">{{ currentZoneRgb.b }}</span>
           </div>
         </div>
       </div>
@@ -567,7 +701,7 @@ onUnmounted(() => {
             <span>背光亮度（0–4 档）</span>
             <span class="badge accent">{{ draft.brightness }} / 4</span>
           </div>
-          <input type="range" min="0" max="4" step="1" v-model.number="draft.brightness" @input="scheduleApplyLed" />
+          <input type="range" min="0" max="4" step="1" v-model.number="draft.brightness" @input="scheduleApplyLed" @change="clampBrightnessAndSpeed" />
         </div>
 
         <div v-if="draft.effect !== 'static'">
@@ -575,7 +709,7 @@ onUnmounted(() => {
             <span>灯效动画速度</span>
             <span class="badge">{{ draft.speed }} / 10</span>
           </div>
-          <input type="range" min="1" max="10" step="1" v-model.number="draft.speed" @input="scheduleApplyLed" />
+          <input type="range" min="1" max="10" step="1" v-model.number="draft.speed" @input="scheduleApplyLed" @change="clampBrightnessAndSpeed" />
         </div>
 
         <div class="row-between">
@@ -591,7 +725,9 @@ onUnmounted(() => {
               v-model.number="draft.sleep_timer_secs"
               style="width: 78px;"
               :disabled="!draft.sleep_timer_enabled"
-              @change="scheduleApplyLed"
+              @input="dirty = true; liveSaved = false"
+              @change="onSleepTimerChange"
+              @blur="onSleepTimerBlur"
             />
             <span class="card-sub">秒</span>
             <div class="switch" :class="{ on: draft.sleep_timer_enabled }" @click="toggleSleepTimer">
@@ -642,12 +778,62 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.color-picker {
-  width: 44px;
-  height: 32px;
-  border: none;
-  background: transparent;
+.dark-color-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.dark-color-trigger:hover {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.dark-color-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.dark-color-hex {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dark-color-caret {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.dark-color-panel {
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+}
+
+.dark-color-hex-input {
+  width: 110px;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+}
+
+.dark-color-rgb-row {
+  display: grid;
+  grid-template-columns: 30px 1fr 44px;
+  align-items: center;
+  gap: 10px;
 }
 
 .profile-chip {

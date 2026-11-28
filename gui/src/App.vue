@@ -82,6 +82,8 @@ let pollInFlight = false;
 let consecutivePollFailures = 0;
 let osdTimer: number | null = null;
 let unlistenOsd: (() => void) | null = null;
+let unlistenStateChanged: (() => void) | null = null;
+let pendingRefresh = false;
 const toastTimers = new Map<number, number>();
 
 const readyState = computed<FullControlCenterState | null>(() =>
@@ -152,6 +154,7 @@ function handleDirtyChange(dirty: boolean) {
 }
 
 function requestSwitchTab(target: TabKey) {
+  if (conn.value.status !== 'ready') return;
   if (target === activeTab.value) return;
   if (currentPageDirty.value) {
     pendingTab.value = target;
@@ -215,7 +218,10 @@ function showOsd(ev: OsdEvent) {
 }
 
 async function refreshFull() {
-  if (refreshing.value) return;
+  if (refreshing.value) {
+    pendingRefresh = true;
+    return;
+  }
   refreshing.value = true;
   try {
     const s = await ccApi.getFullState();
@@ -236,6 +242,7 @@ async function refreshFull() {
       statusKind.value = s.capabilities.backend_mode === 'mock' ? 'warn' : 'ok';
     }
   } catch (err: unknown) {
+    pendingRefresh = false;
     const reason = formatError(err);
     conn.value = { status: 'disconnected', error: reason };
     currentPageDirty.value = false;
@@ -245,10 +252,37 @@ async function refreshFull() {
     pushToast('err', '后台控制服务连接失败', reason);
   } finally {
     refreshing.value = false;
+    if (pendingRefresh) {
+      pendingRefresh = false;
+      void refreshFull();
+    }
+  }
+}
+
+let reconnectProbing = false;
+let lastReconnectProbeAt = 0;
+
+/** Quiet background retry while disconnected (e.g. a --minimized autostart that beat the daemon at login). */
+async function tryAutoReconnect() {
+  const now = Date.now();
+  if (reconnectProbing || refreshing.value || now - lastReconnectProbeAt < 5000) return;
+  lastReconnectProbeAt = now;
+  reconnectProbing = true;
+  try {
+    await ccApi.getTelemetry();
+    void refreshFull();
+  } catch {
+    /* daemon still unavailable; keep waiting without toasts */
+  } finally {
+    reconnectProbing = false;
   }
 }
 
 async function pollTelemetry() {
+  if (conn.value.status === 'disconnected') {
+    void tryAutoReconnect();
+    return;
+  }
   if (pollInFlight || conn.value.status !== 'ready') return;
   pollInFlight = true;
   try {
@@ -278,6 +312,9 @@ onMounted(async () => {
   pollTimer = window.setInterval(pollTelemetry, 1500);
   try {
     unlistenOsd = await ccApi.onOsdEvent((ev) => showOsd(ev));
+    unlistenStateChanged = await ccApi.onStateChanged(() => {
+      void refreshFull();
+    });
   } catch {
     /* running outside Tauri */
   }
@@ -287,6 +324,7 @@ onUnmounted(() => {
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (osdTimer !== null) window.clearTimeout(osdTimer);
   if (unlistenOsd) unlistenOsd();
+  if (unlistenStateChanged) unlistenStateChanged();
   for (const timer of toastTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -315,7 +353,7 @@ onUnmounted(() => {
         </div>
         <div>
           <div class="cc-brand-title">七彩虹控制中心</div>
-          <div class="cc-brand-sub">Linux v1.1.1</div>
+          <div class="cc-brand-sub">Linux v1.2.0</div>
         </div>
       </div>
 
@@ -326,6 +364,7 @@ onUnmounted(() => {
           type="button"
           class="cc-nav-btn"
           :class="{ active: activeTab === item.key }"
+          :disabled="conn.status !== 'ready'"
           @click="requestSwitchTab(item.key)"
         >
           <svg

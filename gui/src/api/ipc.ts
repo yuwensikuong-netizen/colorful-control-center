@@ -109,6 +109,19 @@ export interface OsdEvent {
   value_pct?: number | null;
 }
 
+export interface CpuOcApplyRequest {
+  pl1_w: number;
+  pl2_w: number;
+  tau_s: number;
+  turbo_enabled: boolean;
+  freq_limit_mhz: number;
+  epp_preference: string;
+  core_voltage_offset_mv: number;
+  cache_voltage_offset_mv: number;
+  igpu_voltage_offset_mv: number;
+  risk_acknowledged: boolean;
+}
+
 export interface MacroStep { key: string; is_press: boolean; delay_ms: number; }
 export type KeyAction =
   | { kind: 'remap_key'; target_key: string }
@@ -129,6 +142,8 @@ export interface FlexikeyState {
   heatmap: Record<string, number>;
   emergency_chord: string;
 }
+
+export type GpuMuxMode = 'integrated' | 'discrete' | 'ms_hybrid' | 'dds';
 
 export interface FullControlCenterState {
   capabilities: {
@@ -151,6 +166,9 @@ export interface FullControlCenterState {
     write_guard_active: boolean;
     write_guard_reason: string;
     support_battery_refresh?: boolean;
+    supported_mux_modes: GpuMuxMode[];
+    support_silent_fan: boolean;
+    prime_profile?: string | null;
   };
   telemetry: {
     timestamp_ms: number;
@@ -165,8 +183,9 @@ export interface FullControlCenterState {
     ac_online: boolean; battery_pct: number; total_system_power_w: number;
   };
   power_mode: 'quiet' | 'power_saving' | 'performance' | 'entertainment';
-  gpu_mux_mode: 'ms_hybrid' | 'discrete' | 'integrated';
-  pending_gpu_mux_mode?: 'ms_hybrid' | 'discrete' | 'integrated' | null;
+  gpu_mux_mode: GpuMuxMode;
+  pending_gpu_mux_mode?: GpuMuxMode | null;
+  gpu_mux_error?: string | null;
   skin_color_idx: number;
   language: string;
   devices: {
@@ -191,7 +210,10 @@ export interface FullControlCenterState {
     present: boolean; ac_online: boolean; status: string;
     capacity_pct: number; health_pct: number;
     design_capacity_mwh: number; full_charge_capacity_mwh: number; energy_now_mwh: number;
-    voltage_mv: number; power_w: number; cycle_count: number; verdict: string;
+    voltage_mv: number; power_w: number; cycle_count: number;
+    cycle_count_known: boolean;
+    manufacture_date?: string | null;
+    verdict: string;
     charge_limit_enabled: boolean; charge_mode: string;
     charge_start_pct: number; charge_stop_pct: number;
     valid_start_steps: number[]; valid_stop_steps: number[];
@@ -251,10 +273,11 @@ export const FAN_MODE_LABELS: Record<FullControlCenterState['fan']['mode'], stri
   turbo: '狂暴强冷',
 };
 
-export const GPU_MUX_LABELS: Record<FullControlCenterState['gpu_mux_mode'], string> = {
+export const GPU_MUX_LABELS: Record<GpuMuxMode, string> = {
   ms_hybrid: '混合输出',
   discrete: '独显直连',
   integrated: '纯核显',
+  dds: '动态混合 (DDS)',
 };
 
 export type SceneId = 'quiet_office' | 'daily_balanced' | 'full_gaming' | 'battery_endurance';
@@ -327,6 +350,8 @@ export function matchActiveScene(state: FullControlCenterState): SceneId | null 
       if (has60 && !state.energy_save.low_refresh_rate_enabled && state.energy_save.current_refresh_rate_hz > 65) {
         return null;
       }
+    } else if (state.energy_save.low_refresh_rate_enabled) {
+      return null;
     }
     return scene.id;
   }
@@ -335,6 +360,18 @@ export function matchActiveScene(state: FullControlCenterState): SceneId | null 
 
 export function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Clamp an unknown numeric value to an integer within [min, max], returning fallback on empty/NaN/non-finite inputs. */
+export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  const safeFallback = Math.min(hi, Math.max(lo, Math.round(Number.isFinite(fallback) ? fallback : lo)));
+  if (value === null || value === undefined || typeof value === 'boolean') return safeFallback;
+  if (typeof value === 'string' && value.trim() === '') return safeFallback;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return safeFallback;
+  return Math.min(hi, Math.max(lo, Math.round(num)));
 }
 
 // 10 original skin accent colors extracted from oem.ini [CustomSkinColor]
@@ -364,6 +401,12 @@ export const ccApi = {
   getTelemetry: () => invokeJson<FullControlCenterState['telemetry']>('get_telemetry'),
   setPowerMode: (mode: number) => invokeJson<WriteVerifyResult>('set_power_mode', { mode }),
   setGpuMuxMode: (mode: number) => invokeJson<WriteVerifyResult>('set_gpu_mux_mode', { mode }),
+  clearGpuMuxError: async (): Promise<WriteVerifyResult> => {
+    if (!isTauri()) {
+      return { ok: true, verified: true, message: '已清除显卡输出模式提示（预览模式）' };
+    }
+    return invokeJson<WriteVerifyResult>('clear_gpu_mux_error');
+  },
   setDeviceToggles: (toggles: FullControlCenterState['devices']) =>
     invokeJson<WriteVerifyResult>('set_device_toggles', { json: JSON.stringify(toggles) }),
   setUiPreferences: (skinColorIdx: number, language: string) =>
@@ -393,11 +436,13 @@ export const ccApi = {
     invokeJson<WriteVerifyResult>('set_flexikey_state', { stateJson: JSON.stringify(state) }),
   clearFlexikeyHeatmap: () => invoke<boolean>('clear_flexikey_heatmap'),
   simulateFlexikeyHit: (keyName: string) => invoke<boolean>('simulate_flexikey_hit', { keyName }),
-  applyCpuOc: (req: Record<string, unknown>) =>
+  applyCpuOc: (req: CpuOcApplyRequest) =>
     invokeJson<WriteVerifyResult>('apply_cpu_oc', { reqJson: JSON.stringify(req) }),
   applyGpuOc: (coreOffsetMhz: number, vramOffsetMhz: number, riskAcknowledged: boolean) =>
     invokeJson<WriteVerifyResult>('apply_gpu_oc', { coreOffsetMhz, vramOffsetMhz, riskAcknowledged }),
   fixGpuDynamicBoost: () => invokeJson<WriteVerifyResult>('fix_gpu_dynamic_boost'),
+  getAutostartEnabled: () => invoke<boolean>('get_autostart_enabled'),
+  setAutostartEnabled: (enabled: boolean) => invoke<boolean>('set_autostart_enabled', { enabled }),
   onOsdEvent: (cb: (ev: OsdEvent) => void) =>
     listen<string>('osd-event', (e) => {
       try {
@@ -406,6 +451,10 @@ export const ccApi = {
       } catch {
         /* ignore malformed event */
       }
+    }),
+  onStateChanged: (cb: () => void) =>
+    listen('state-changed', () => {
+      cb();
     }),
 };
 
@@ -427,39 +476,86 @@ export async function applyScene(
     };
   }
 
-  const fanRes = await ccApi.setFanMode(scene.fanModeId);
+  let fanRes: WriteVerifyResult;
+  try {
+    fanRes = await ccApi.setFanMode(scene.fanModeId);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      verified: false,
+      message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（风扇调速异常：${formatError(err)}）`,
+    };
+  }
   if (!fanRes.ok) {
     return {
       ok: false,
       verified: false,
-      message: `切换「${scene.title}」时风扇调速失败：${fanRes.message}`,
+      message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（${fanRes.message}）`,
     };
   }
 
-  let switched60Hz = false;
+  let refreshSuffix = '';
   let refreshVerified = true;
 
+  let state: FullControlCenterState;
+  try {
+    state = currentState ?? (await ccApi.getFullState());
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      verified: false,
+      message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（读取刷新率状态失败：${formatError(err)}）`,
+    };
+  }
+
   if (scene.preferLowRefreshRate) {
-    const state = currentState ?? (await ccApi.getFullState());
     if (state.energy_save.available_refresh_rates_hz.includes(60)) {
-      const refreshRes = await ccApi.setLowRefreshRate(true);
+      let refreshRes: WriteVerifyResult;
+      try {
+        refreshRes = await ccApi.setLowRefreshRate(true);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          verified: false,
+          message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（切换 60Hz 低刷失败：${formatError(err)}）`,
+        };
+      }
       if (!refreshRes.ok) {
         return {
           ok: false,
           verified: false,
-          message: `已切换至省电与自动温控，但切换 60Hz 刷新率失败：${refreshRes.message}`,
+          message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（${refreshRes.message}）`,
         };
       }
-      switched60Hz = true;
+      refreshSuffix = '，屏幕已切换至 60Hz';
       refreshVerified = refreshRes.verified;
     }
+  } else if (state.energy_save.low_refresh_rate_enabled) {
+    let refreshRes: WriteVerifyResult;
+    try {
+      refreshRes = await ccApi.setLowRefreshRate(false);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        verified: false,
+        message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（恢复高刷新率失败：${formatError(err)}）`,
+      };
+    }
+    if (!refreshRes.ok) {
+      return {
+        ok: false,
+        verified: false,
+        message: `切换「${scene.title}」失败：电源模式已切换但后续步骤失败，状态未完全同步（${refreshRes.message}）`,
+      };
+    }
+    refreshSuffix = '，已恢复高刷新率';
+    refreshVerified = refreshRes.verified;
   }
 
   const allVerified = powerRes.verified && fanRes.verified && refreshVerified;
-  const suffix = switched60Hz ? '，屏幕已切换至 60Hz' : '';
   return {
     ok: true,
     verified: allVerified,
-    message: `已切换至「${scene.title}」场景${suffix}`,
+    message: `已切换至「${scene.title}」场景${refreshSuffix}`,
   };
 }

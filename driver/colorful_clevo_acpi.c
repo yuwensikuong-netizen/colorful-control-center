@@ -136,13 +136,19 @@ static int clevo_eval_dsm(struct colorful_clevo_state *st, u32 cmd,
 		*out_len = 0;
 
 	if (res->type == ACPI_TYPE_INTEGER) {
-		if (out_int)
-			*out_int = (u32)res->integer.value;
-		if (out_buf) {
-			u32 v = (u32)res->integer.value;
-			memcpy(out_buf, &v, sizeof(v));
-			if (out_len)
-				*out_len = sizeof(v);
+		u32 v = (u32)res->integer.value;
+		if (v == 0x80000002U) {
+			ret = -EOPNOTSUPP;
+		} else if (v == 0xFFFFFFFFU) {
+			ret = -EIO;
+		} else {
+			if (out_int)
+				*out_int = v;
+			if (out_buf) {
+				memcpy(out_buf, &v, sizeof(v));
+				if (out_len)
+					*out_len = sizeof(v);
+			}
 		}
 	} else if (res->type == ACPI_TYPE_BUFFER) {
 		u32 copy_len = min_t(u32, res->buffer.length, COLORFUL_DCHU_BUF_SIZE);
@@ -155,13 +161,19 @@ static int clevo_eval_dsm(struct colorful_clevo_state *st, u32 cmd,
 	} else if (res->type == ACPI_TYPE_PACKAGE && res->package.count > 0) {
 		union acpi_object *elem = &res->package.elements[0];
 		if (elem->type == ACPI_TYPE_INTEGER) {
-			if (out_int)
-				*out_int = (u32)elem->integer.value;
-			if (out_buf) {
-				u32 v = (u32)elem->integer.value;
-				memcpy(out_buf, &v, sizeof(v));
-				if (out_len)
-					*out_len = sizeof(v);
+			u32 v = (u32)elem->integer.value;
+			if (v == 0x80000002U) {
+				ret = -EOPNOTSUPP;
+			} else if (v == 0xFFFFFFFFU) {
+				ret = -EIO;
+			} else {
+				if (out_int)
+					*out_int = v;
+				if (out_buf) {
+					memcpy(out_buf, &v, sizeof(v));
+					if (out_len)
+						*out_len = sizeof(v);
+				}
 			}
 		} else if (elem->type == ACPI_TYPE_BUFFER) {
 			u32 copy_len = min_t(u32, elem->buffer.length, COLORFUL_DCHU_BUF_SIZE);
@@ -171,6 +183,8 @@ static int clevo_eval_dsm(struct colorful_clevo_state *st, u32 cmd,
 				*out_len = copy_len;
 			if (out_int && copy_len >= 4)
 				memcpy(out_int, elem->buffer.pointer, 4);
+		} else {
+			ret = -EPROTO;
 		}
 	} else {
 		ret = -EPROTO;
@@ -201,13 +215,17 @@ static int clevo_eval_wmi_int(struct colorful_clevo_state *st, u32 cmd,
 		return 0;
 
 	if (obj->type == ACPI_TYPE_INTEGER) {
-		if (out_int)
-			*out_int = (u32)obj->integer.value;
-		if (out_buf) {
-			u32 v = (u32)obj->integer.value;
-			memcpy(out_buf, &v, sizeof(v));
-			if (out_len)
-				*out_len = sizeof(v);
+		u32 v = (u32)obj->integer.value;
+		if (v == 0xFFFFFFFFU) {
+			ret = -EIO;
+		} else {
+			if (out_int)
+				*out_int = v;
+			if (out_buf) {
+				memcpy(out_buf, &v, sizeof(v));
+				if (out_len)
+					*out_len = sizeof(v);
+			}
 		}
 	} else if (obj->type == ACPI_TYPE_BUFFER) {
 		u32 copy_len = min_t(u32, obj->buffer.length, COLORFUL_DCHU_BUF_SIZE);
@@ -225,17 +243,18 @@ static int clevo_eval_wmi_int(struct colorful_clevo_state *st, u32 cmd,
 
 static int clevo_dchu_get_int(struct colorful_clevo_state *st, u32 cmd, u32 *out)
 {
-	int ret;
+	int ret = -ENODEV;
 
 	mutex_lock(&st->lock);
 	if (st->has_dsm) {
 		ret = clevo_eval_dsm(st, cmd, NULL, 0, NULL, NULL, out);
-		if (ret == 0) {
+		if (ret == 0 || !st->has_wmi_method) {
 			mutex_unlock(&st->lock);
-			return 0;
+			return ret;
 		}
 	}
-	ret = clevo_eval_wmi_int(st, cmd, 0, out, NULL, NULL);
+	if (st->has_wmi_method)
+		ret = clevo_eval_wmi_int(st, cmd, 0, out, NULL, NULL);
 	mutex_unlock(&st->lock);
 	return ret;
 }
@@ -244,7 +263,7 @@ static int clevo_dchu_set_int(struct colorful_clevo_state *st, u32 cmd,
 			      u32 arg, u32 *out)
 {
 	u8 le[4];
-	int ret;
+	int ret = -ENODEV;
 
 	le[0] = arg & 0xFF;
 	le[1] = (arg >> 8) & 0xFF;
@@ -254,12 +273,13 @@ static int clevo_dchu_set_int(struct colorful_clevo_state *st, u32 cmd,
 	mutex_lock(&st->lock);
 	if (st->has_dsm) {
 		ret = clevo_eval_dsm(st, cmd, le, 4, NULL, NULL, out);
-		if (ret == 0) {
+		if (ret == 0 || !st->has_wmi_method) {
 			mutex_unlock(&st->lock);
-			return 0;
+			return ret;
 		}
 	}
-	ret = clevo_eval_wmi_int(st, cmd, arg, out, NULL, NULL);
+	if (st->has_wmi_method)
+		ret = clevo_eval_wmi_int(st, cmd, arg, out, NULL, NULL);
 	mutex_unlock(&st->lock);
 	return ret;
 }
@@ -267,17 +287,18 @@ static int clevo_dchu_set_int(struct colorful_clevo_state *st, u32 cmd,
 static int clevo_dchu_get_buf(struct colorful_clevo_state *st, u32 cmd,
 			      u8 *out_buf, u32 *out_len)
 {
-	int ret;
+	int ret = -ENODEV;
 
 	mutex_lock(&st->lock);
 	if (st->has_dsm) {
 		ret = clevo_eval_dsm(st, cmd, NULL, 0, out_buf, out_len, NULL);
-		if (ret == 0) {
+		if (ret == 0 || !st->has_wmi_method) {
 			mutex_unlock(&st->lock);
-			return 0;
+			return ret;
 		}
 	}
-	ret = clevo_eval_wmi_int(st, cmd, 0, NULL, out_buf, out_len);
+	if (st->has_wmi_method)
+		ret = clevo_eval_wmi_int(st, cmd, 0, NULL, out_buf, out_len);
 	mutex_unlock(&st->lock);
 	return ret;
 }
@@ -286,21 +307,21 @@ static int clevo_dchu_set_buf(struct colorful_clevo_state *st, u32 cmd,
 			      const u8 *in_buf, u32 in_len,
 			      u8 *out_buf, u32 *out_len)
 {
-	int ret;
+	int ret = -ENODEV;
 
 	mutex_lock(&st->lock);
 	if (st->has_dsm) {
 		ret = clevo_eval_dsm(st, cmd, in_buf, in_len, out_buf, out_len, NULL);
-		if (ret == 0) {
+		if (ret == 0 || !st->has_wmi_method) {
 			mutex_unlock(&st->lock);
-			return 0;
+			return ret;
 		}
 	}
 	if (st->has_wmi_method && in_len >= 4) {
 		u32 arg = in_buf[0] | ((u32)in_buf[1] << 8) |
 			  ((u32)in_buf[2] << 16) | ((u32)in_buf[3] << 24);
 		ret = clevo_eval_wmi_int(st, cmd, arg, NULL, out_buf, out_len);
-	} else {
+	} else if (!st->has_dsm) {
 		ret = -ENODEV;
 	}
 	mutex_unlock(&st->lock);
@@ -762,7 +783,7 @@ static int clevo_init_subsystems(struct colorful_clevo_state *st, struct device 
 	st->miscdev.minor = MISC_DYNAMIC_MINOR;
 	st->miscdev.name = COLORFUL_CLEVO_DEV_NAME;
 	st->miscdev.fops = &clevo_misc_fops;
-	st->miscdev.mode = 0660;
+	st->miscdev.mode = 0600;
 	ret = misc_register(&st->miscdev);
 	if (ret) {
 		pr_err("failed to register misc device: %d\n", ret);

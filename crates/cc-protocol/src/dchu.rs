@@ -55,16 +55,62 @@ pub fn encode_power_mode(mode: PowerMode, enable_dtt_bit: bool) -> (u32, u32) {
     (CMD_SYSTEM_CTRL, pack_subcmd_u32(25, val))
 }
 
-/// Legacy GPU switch: CMD 121, subcmd 11
-pub fn encode_gpu_mux_legacy(mode: GpuMuxMode) -> (u32, u32) {
-    (CMD_SYSTEM_CTRL, pack_subcmd_u32(11, mode as u32))
+/// CMD 79 (`0x4F`): Energy Star / ADJP power profile (`dchu.asl:2656-2685`).
+/// - 0: Performance / Entertainment (clear PSF1[5:4])
+/// - 1: PowerSaving (PSF1[5:4] = 0x10)
+/// - 2: Quiet (PSF1[5:4] = 0x20)
+pub fn encode_energy_star_mode(mode: PowerMode) -> (u32, u32) {
+    let val = match mode {
+        PowerMode::Performance | PowerMode::Entertainment => 0,
+        PowerMode::PowerSaving => 1,
+        PowerMode::Quiet => 2,
+    };
+    (CMD_ENERGY_STAR_MODE, val)
 }
 
-/// Modern GPU switch (`GPUSwitch_new`): CMD 4 package `[0x16, mode, 0...]`
+/// Query current GPU MUX mode & supported modes mask: CMD 4 (`PK04`) package `[0x15, 0...]`.
+pub fn encode_gpu_mux_query_block4() -> [u8; 256] {
+    let mut buf = [0u8; 256];
+    buf[0] = 0x15;
+    buf
+}
+
+/// Parse CMD 4 (`PK04`) `0x15` response (`dchu.asl:489-510`):
+/// - `buf[0]`: current mode (1=Integrated, 2=Discrete, 3=MsHybrid, 4=Dds)
+/// - `buf[1] & 0x0F`: supported modes bitmask (bit0=Integrated, bit1=Discrete, bit2=MsHybrid, bit3=Dds)
+pub fn parse_gpu_mux_query_block4(buf: &[u8]) -> Option<(GpuMuxMode, Vec<GpuMuxMode>)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let current = GpuMuxMode::from_bios_code(buf[0])?;
+    let mask = buf[1] & 0x0F;
+    let mut supported = Vec::with_capacity(4);
+    if mask != 0 {
+        const ORDERED_MODES: [(u8, GpuMuxMode); 4] = [
+            (0x01, GpuMuxMode::Integrated),
+            (0x02, GpuMuxMode::Discrete),
+            (0x04, GpuMuxMode::MsHybrid),
+            (0x08, GpuMuxMode::Dds),
+        ];
+        for (bit, mode) in ORDERED_MODES {
+            if (mask & bit) != 0 {
+                supported.push(mode);
+            }
+        }
+        if !supported.contains(&current) {
+            supported.push(current);
+        }
+    } else {
+        supported.push(current);
+    }
+    Some((current, supported))
+}
+
+/// Modern GPU switch (`GPUSwitch_new`): CMD 4 (`PK04`) package `[0x16, bios_code (1..=4), 0...]`.
 pub fn encode_gpu_mux_block4(mode: GpuMuxMode) -> [u8; 256] {
     let mut buf = [0u8; 256];
     buf[0] = 0x16;
-    buf[1] = mode as u8;
+    buf[1] = mode.to_bios_code();
     buf
 }
 
@@ -262,6 +308,24 @@ pub struct Block7Battery {
     pub stop_charging_threshold: u8,
 }
 
+/// Decode Smart Battery Specification (SBS) 16-bit ManufactureDate into `YYYY-MM-DD`.
+/// Bit layout: bits[15:9] = year - 1980, bits[8:5] = month (1..=12), bits[4:0] = day (1..=31).
+pub fn format_sbs_date(raw: u16) -> Option<String> {
+    let year = ((raw >> 9) as u32) + 1980;
+    let month = ((raw >> 5) & 0x0F) as u32;
+    let day = (raw & 0x1F) as u32;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{:04}-{:02}-{:02}", year, month, day))
+}
+
+impl Block7Battery {
+    pub fn manufacture_date_str(&self) -> Option<String> {
+        format_sbs_date(self.manufacture_date)
+    }
+}
+
 pub fn parse_block7_battery(buf: &[u8]) -> Option<Block7Battery> {
     if buf.len() < 21 {
         return None;
@@ -279,17 +343,9 @@ pub fn parse_block7_battery(buf: &[u8]) -> Option<Block7Battery> {
     })
 }
 
-/// FlexiCharger modern Block 4 payload `[0x1F, enable, start_pct, stop_pct]`
-pub fn encode_flexicharger_block4(enable: bool, start_pct: u8, stop_pct: u8) -> [u8; 256] {
-    let mut buf = [0u8; 256];
-    buf[0] = 0x1F;
-    buf[1] = if enable { 1 } else { 0 };
-    buf[2] = start_pct.clamp(40, 95);
-    buf[3] = stop_pct.clamp(start_pct.saturating_add(5).min(100), 100);
-    buf
-}
-
-/// Classic Energy Save / Charge Threshold CMD 118 (`0x76`) sequence
+/// Energy Save schedule CMD 118 (`0x76`) 4-step sequence (`dchu.asl:3068-3144`).
+/// Emits only subcommands `0x01..=0x04` (RTC + day masks + Schedule 1/2);
+/// intentionally never emits `0x05`/`0x06`, which belong to FlexiCharger (`FCMD 0xCB`).
 pub fn encode_energy_save_sequence(
     profile: &EnergySaveProfile,
     dow_sun0: u8,
@@ -298,7 +354,7 @@ pub fn encode_energy_save_sequence(
     sec: u8,
     enable: bool,
 ) -> Vec<(u32, u32)> {
-    let mut cmds = Vec::with_capacity(6);
+    let mut cmds = Vec::with_capacity(4);
 
     // 1. Sync RTC time (0x01)
     let rtc = 0x0100_0000u32
@@ -308,39 +364,32 @@ pub fn encode_energy_save_sequence(
         | ((dow_sun0 as u32 & 0x07) << 17);
     cmds.push((CMD_ENERGY_SAVE, rtc));
 
-    // 2. Days mask + Discharge limit (0x02)
+    // 2. Schedule 1 & Schedule 2 day masks (0x02 -> C701 = byte0, C801 = byte1)
     let day_byte = if profile.everyday { 0xFF } else { profile.days_mask & 0x7F };
-    let days_cmd = 0x0200_0000u32 | (day_byte as u32) | ((profile.discharge_limit_pct as u32) << 8);
+    let s1_days = if enable && profile.schedule1_enabled { day_byte } else { 0 };
+    let s2_days = if enable && profile.schedule2_enabled { day_byte } else { 0 };
+    let days_cmd = 0x0200_0000u32 | (s1_days as u32) | ((s2_days as u32) << 8);
     cmds.push((CMD_ENERGY_SAVE, days_cmd));
 
-    // 3. Schedule 1 (0x03)
-    let s1 = if profile.schedule1_enabled {
+    // 3. Schedule 1 hours (0x03 -> FCMD 0xC7)
+    let s1 = if enable && profile.schedule1_enabled {
         0x0300_0000u32
-            | ((profile.schedule1_start_hour as u32) << 6)
-            | (((profile.schedule1_end_hour as u32) + 1) << 17)
+            | ((profile.schedule1_start_hour as u32 & 0x1F) << 6)
+            | ((profile.schedule1_end_hour as u32 & 0x1F) << 17)
     } else {
         0x0300_0000u32
     };
     cmds.push((CMD_ENERGY_SAVE, s1));
 
-    // 4. Schedule 2 (0x04)
-    let s2 = if profile.schedule2_enabled {
+    // 4. Schedule 2 hours (0x04 -> FCMD 0xC8)
+    let s2 = if enable && profile.schedule2_enabled {
         0x0400_0000u32
-            | ((profile.schedule2_start_hour as u32) << 6)
-            | (((profile.schedule2_end_hour as u32) + 1) << 17)
+            | ((profile.schedule2_start_hour as u32 & 0x1F) << 6)
+            | ((profile.schedule2_end_hour as u32 & 0x1F) << 17)
     } else {
         0x0400_0000u32
     };
     cmds.push((CMD_ENERGY_SAVE, s2));
-
-    // 5. Charge/Discharge limits (0x06)
-    let limits = 0x0600_0000u32
-        | (profile.discharge_limit_pct as u32)
-        | ((profile.charge_limit_pct as u32) << 8);
-    cmds.push((CMD_ENERGY_SAVE, limits));
-
-    // 6. Enable/Disable utility (0x05)
-    cmds.push((CMD_ENERGY_SAVE, if enable { 0x0500_0001 } else { 0x0500_0000 }));
 
     cmds
 }
@@ -547,15 +596,133 @@ mod tests {
     #[test]
     fn test_energy_save_sequence() {
         let mut p = EnergySaveProfile::default();
+        p.everyday = false;
+        p.days_mask = 0x3E; // Mon..Fri
         p.schedule1_enabled = true;
         p.schedule1_start_hour = 9;
         p.schedule1_end_hour = 12;
+        p.schedule2_enabled = true;
+        p.schedule2_start_hour = 14;
+        p.schedule2_end_hour = 17;
         p.discharge_limit_pct = 50;
         p.charge_limit_pct = 80;
-        let seq = encode_energy_save_sequence(&p, 1, 10, 30, 0, true);
-        assert_eq!(seq.len(), 6);
-        assert_eq!(seq[4], (118, 0x0600_5032)); // 80=0x50, 50=0x32
-        assert_eq!(seq[5], (118, 0x0500_0001));
+
+        // Enabled: exactly 4 subcommands (0x01..=0x04), never 0x05 or 0x06
+        let seq = encode_energy_save_sequence(&p, 1, 10, 30, 5, true);
+        assert_eq!(seq.len(), 4);
+        assert_eq!(
+            seq[0],
+            (CMD_ENERGY_SAVE, 0x0100_0000 | 5 | (30 << 6) | (10 << 12) | (1 << 17))
+        );
+        // Subcmd 0x02: byte0 = s1_days (0x3E), byte1 = s2_days (0x3E), NOT discharge_limit_pct
+        assert_eq!(seq[1], (CMD_ENERGY_SAVE, 0x0200_3E3E));
+        // Subcmd 0x03/0x04: exact end_hour without +1 offset
+        assert_eq!(seq[2], (CMD_ENERGY_SAVE, 0x0300_0000 | (9 << 6) | (12 << 17)));
+        assert_eq!(seq[3], (CMD_ENERGY_SAVE, 0x0400_0000 | (14 << 6) | (17 << 17)));
+
+        // Disabled: clears day masks & schedule slots, still 4 commands (never touches FlexiCharger)
+        let seq_off = encode_energy_save_sequence(&p, 1, 10, 30, 0, false);
+        assert_eq!(seq_off.len(), 4);
+        assert_eq!(seq_off[1], (CMD_ENERGY_SAVE, 0x0200_0000));
+        assert_eq!(seq_off[2], (CMD_ENERGY_SAVE, 0x0300_0000));
+        assert_eq!(seq_off[3], (CMD_ENERGY_SAVE, 0x0400_0000));
+
+        // Partial schedule (only schedule1 enabled with everyday=true)
+        p.everyday = true;
+        p.schedule2_enabled = false;
+        let seq_partial = encode_energy_save_sequence(&p, 0, 8, 0, 0, true);
+        assert_eq!(seq_partial[1], (CMD_ENERGY_SAVE, 0x0200_00FF));
+        assert_eq!(seq_partial[2], (CMD_ENERGY_SAVE, 0x0300_0000 | (9 << 6) | (12 << 17)));
+        assert_eq!(seq_partial[3], (CMD_ENERGY_SAVE, 0x0400_0000));
+    }
+
+    #[test]
+    fn test_gpu_mux_block4_encoding_and_query_parser() {
+        // 1-based BIOS codes matching DSDT PK04(0x15/0x16)
+        assert_eq!(GpuMuxMode::Integrated.to_bios_code(), 1);
+        assert_eq!(GpuMuxMode::Discrete.to_bios_code(), 2);
+        assert_eq!(GpuMuxMode::MsHybrid.to_bios_code(), 3);
+        assert_eq!(GpuMuxMode::Dds.to_bios_code(), 4);
+
+        assert_eq!(GpuMuxMode::try_from_u8(0), None);
+        assert_eq!(GpuMuxMode::try_from_u8(1), Some(GpuMuxMode::Integrated));
+        assert_eq!(GpuMuxMode::try_from_u8(2), Some(GpuMuxMode::Discrete));
+        assert_eq!(GpuMuxMode::try_from_u8(3), Some(GpuMuxMode::MsHybrid));
+        assert_eq!(GpuMuxMode::try_from_u8(4), Some(GpuMuxMode::Dds));
+        assert_eq!(GpuMuxMode::try_from_u8(5), None);
+
+        let q = encode_gpu_mux_query_block4();
+        assert_eq!(q[0], 0x15);
+        assert_eq!(q[1], 0x00);
+
+        let set_hybrid = encode_gpu_mux_block4(GpuMuxMode::MsHybrid);
+        assert_eq!(set_hybrid[0], 0x16);
+        assert_eq!(set_hybrid[1], 3);
+
+        // Real hardware X15 AT 22 response: [2, 6, 0, 0, 0, 0, 0, 0]
+        let hw_buf = [2u8, 6, 0, 0, 0, 0, 0, 0];
+        let (cur, supported) = parse_gpu_mux_query_block4(&hw_buf).unwrap();
+        assert_eq!(cur, GpuMuxMode::Discrete);
+        assert_eq!(supported, vec![GpuMuxMode::Discrete, GpuMuxMode::MsHybrid]);
+
+        // Zero mask still includes current mode
+        let zero_mask = [3u8, 0];
+        assert_eq!(
+            parse_gpu_mux_query_block4(&zero_mask),
+            Some((GpuMuxMode::MsHybrid, vec![GpuMuxMode::MsHybrid]))
+        );
+
+        // Mask missing current mode appends current
+        let missing_cur = [2u8, 0x04];
+        assert_eq!(
+            parse_gpu_mux_query_block4(&missing_cur),
+            Some((GpuMuxMode::Discrete, vec![GpuMuxMode::MsHybrid, GpuMuxMode::Discrete]))
+        );
+
+        // Invalid current mode or short buffer rejected
+        assert_eq!(parse_gpu_mux_query_block4(&[0u8, 0x06]), None);
+        assert_eq!(parse_gpu_mux_query_block4(&[5u8, 0x06]), None);
+        assert_eq!(parse_gpu_mux_query_block4(&[2u8]), None);
+    }
+
+    #[test]
+    fn test_energy_star_mode_mapping() {
+        assert_eq!(encode_energy_star_mode(PowerMode::Performance), (CMD_ENERGY_STAR_MODE, 0));
+        assert_eq!(encode_energy_star_mode(PowerMode::Entertainment), (CMD_ENERGY_STAR_MODE, 0));
+        assert_eq!(encode_energy_star_mode(PowerMode::PowerSaving), (CMD_ENERGY_STAR_MODE, 1));
+        assert_eq!(encode_energy_star_mode(PowerMode::Quiet), (CMD_ENERGY_STAR_MODE, 2));
+    }
+
+    #[test]
+    fn test_sbs_date_and_honest_defaults() {
+        assert_eq!(format_sbs_date(0x550C), Some("2022-08-12".to_string()));
+        assert_eq!(format_sbs_date(0x0000), None);
+        assert_eq!(format_sbs_date(0xFFFF), None);
+
+        let b7 = Block7Battery {
+            manufacture_date: 0x550C,
+            ..Default::default()
+        };
+        assert_eq!(b7.manufacture_date_str(), Some("2022-08-12".to_string()));
+
+        let bat = BatteryState::default();
+        assert!(!bat.present);
+        assert!(!bat.cycle_count_known);
+        assert_eq!(bat.cycle_count, 0);
+        assert_eq!(bat.manufacture_date, None);
+        assert_eq!(bat.verdict, BatteryHealthVerdict::NoBattery);
+        assert!(bat.charge_limit_enabled);
+        assert_eq!(bat.charge_start_pct, 70);
+        assert_eq!(bat.charge_stop_pct, 80);
+
+        let gpu = GpuOcState::default();
+        assert!(!gpu.detected);
+        assert!(!gpu.oc_supported);
+        assert!(!gpu.dynamic_boost_supported);
+        assert_eq!(gpu.oc_backend, "unavailable");
+        assert_eq!(gpu.max_power_limit_w, 0.0);
+        assert_eq!(gpu.core_offset_min_mhz, -200);
+        assert_eq!(gpu.vram_offset_max_mhz, 1000);
     }
 
     #[test]

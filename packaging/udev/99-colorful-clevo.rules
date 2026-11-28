@@ -1,5 +1,6 @@
-# Colorful / Clevo ACPI & USB HID RGB udev rules
-KERNEL=="colorful_clevo", MODE="0660", GROUP="plugdev"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8910", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8297", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-KERNEL=="uinput", MODE="0660", GROUP="input"
+# Colorful / Clevo ACPI, uinput & USB HID RGB udev rules
+# Restrict raw hardware/uinput nodes to root-only so all non-root access goes through colorful-ccd + Polkit.
+KERNEL=="colorful_clevo", MODE="0600", OWNER="root", GROUP="root"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8910", MODE="0600", OWNER="root", GROUP="root"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8297", MODE="0600", OWNER="root", GROUP="root"
+KERNEL=="uinput", MODE="0600", OWNER="root", GROUP="root"

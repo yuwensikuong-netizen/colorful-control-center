@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { FullControlCenterState, WriteVerifyResult } from '../api/ipc';
-import { ccApi, formatError, POWER_MODE_LABELS } from '../api/ipc';
+import type { CpuOcApplyRequest, FullControlCenterState, WriteVerifyResult } from '../api/ipc';
+import { ccApi, clampInt, formatError, POWER_MODE_LABELS } from '../api/ipc';
 import DarkSelect from '../components/DarkSelect.vue';
 import type { DarkSelectOption } from '../components/DarkSelect.vue';
 import UnsavedBar from '../components/UnsavedBar.vue';
@@ -45,6 +45,9 @@ const riskAck = ref(props.state.cpu_oc.risk_acknowledged || props.state.gpu_oc.r
 const effectivePl1Max = computed(() => Math.min(props.state.cpu_oc.pl1_max_w, props.state.cpu_oc.pl2_max_w));
 const showUndervoltCard = computed(
   () => props.state.cpu_oc.undervolt_supported || props.state.capabilities.backend_mode === 'mock'
+);
+const showUndervoltSection = computed(
+  () => showUndervoltCard.value || Boolean(props.state.cpu_oc.undervolt_lock_reason)
 );
 
 const cpuDirty = computed(() => {
@@ -156,6 +159,38 @@ function handleRevert() {
   riskAck.value = c.risk_acknowledged || g.risk_acknowledged;
 }
 
+function buildCpuOcPayload(): CpuOcApplyRequest {
+  const c = props.state.cpu_oc;
+  const safePl1 = clampInt(pl1.value, c.pl1_min_w, effectivePl1Max.value, c.pl1_w);
+  const safePl2 = Math.max(safePl1, clampInt(pl2.value, c.pl2_min_w, c.pl2_max_w, c.pl2_w));
+  pl1.value = safePl1;
+  pl2.value = safePl2;
+  tau.value = clampInt(tau.value, 1, 96, c.tau_s);
+  freqLimit.value = clampInt(freqLimit.value, c.freq_min_mhz, c.freq_max_mhz, c.freq_limit_mhz);
+  coreMv.value = clampInt(coreMv.value, c.voltage_offset_min_mv, c.voltage_offset_max_mv, c.core_voltage_offset_mv);
+  cacheMv.value = clampInt(cacheMv.value, c.voltage_offset_min_mv, c.voltage_offset_max_mv, c.cache_voltage_offset_mv);
+  igpuMv.value = clampInt(igpuMv.value, c.voltage_offset_min_mv, c.voltage_offset_max_mv, c.igpu_voltage_offset_mv);
+  return {
+    pl1_w: safePl1,
+    pl2_w: safePl2,
+    tau_s: tau.value,
+    turbo_enabled: turbo.value,
+    freq_limit_mhz: freqLimit.value,
+    epp_preference: epp.value,
+    core_voltage_offset_mv: coreMv.value,
+    cache_voltage_offset_mv: cacheMv.value,
+    igpu_voltage_offset_mv: igpuMv.value,
+    risk_acknowledged: riskAck.value,
+  };
+}
+
+function clampGpuOffsets(): { core: number; vram: number } {
+  const g = props.state.gpu_oc;
+  coreOffset.value = clampInt(coreOffset.value, g.core_offset_min_mhz, g.core_offset_max_mhz, g.core_offset_mhz);
+  vramOffset.value = clampInt(vramOffset.value, g.vram_offset_min_mhz, g.vram_offset_max_mhz, g.vram_offset_mhz);
+  return { core: coreOffset.value, vram: vramOffset.value };
+}
+
 async function applyCpu() {
   if (!riskAck.value) {
     emit('status', { ok: false, verified: false, message: '请先开启「我了解风险」开关后再应用调校参数' });
@@ -163,20 +198,7 @@ async function applyCpu() {
   }
   applying.value = true;
   try {
-    const safePl1 = Math.min(pl1.value, effectivePl1Max.value);
-    const safePl2 = Math.max(safePl1, pl2.value);
-    const res = await ccApi.applyCpuOc({
-      pl1_w: safePl1,
-      pl2_w: safePl2,
-      tau_s: tau.value,
-      turbo_enabled: turbo.value,
-      freq_limit_mhz: freqLimit.value,
-      epp_preference: epp.value,
-      core_voltage_offset_mv: coreMv.value,
-      cache_voltage_offset_mv: cacheMv.value,
-      igpu_voltage_offset_mv: igpuMv.value,
-      risk_acknowledged: riskAck.value,
-    });
+    const res = await ccApi.applyCpuOc(buildCpuOcPayload());
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
@@ -193,7 +215,8 @@ async function applyGpu() {
   }
   applying.value = true;
   try {
-    const res = await ccApi.applyGpuOc(coreOffset.value, vramOffset.value, riskAck.value);
+    const { core, vram } = clampGpuOffsets();
+    const res = await ccApi.applyGpuOc(core, vram, riskAck.value);
     emit('status', res);
     emit('refresh');
   } catch (err: unknown) {
@@ -212,20 +235,7 @@ async function handleApplyAllDirty(): Promise<boolean> {
   try {
     let lastRes: WriteVerifyResult | null = null;
     if (cpuDirty.value) {
-      const safePl1 = Math.min(pl1.value, effectivePl1Max.value);
-      const safePl2 = Math.max(safePl1, pl2.value);
-      const res = await ccApi.applyCpuOc({
-        pl1_w: safePl1,
-        pl2_w: safePl2,
-        tau_s: tau.value,
-        turbo_enabled: turbo.value,
-        freq_limit_mhz: freqLimit.value,
-        epp_preference: epp.value,
-        core_voltage_offset_mv: coreMv.value,
-        cache_voltage_offset_mv: cacheMv.value,
-        igpu_voltage_offset_mv: igpuMv.value,
-        risk_acknowledged: riskAck.value,
-      });
+      const res = await ccApi.applyCpuOc(buildCpuOcPayload());
       lastRes = res;
       if (!res.ok) {
         emit('status', res);
@@ -234,7 +244,8 @@ async function handleApplyAllDirty(): Promise<boolean> {
       }
     }
     if (gpuDirty.value && props.state.gpu_oc.oc_supported) {
-      const res = await ccApi.applyGpuOc(coreOffset.value, vramOffset.value, riskAck.value);
+      const { core, vram } = clampGpuOffsets();
+      const res = await ccApi.applyGpuOc(core, vram, riskAck.value);
       lastRes = res;
       if (!res.ok) {
         emit('status', res);
@@ -302,7 +313,7 @@ defineExpose({
 
     <!-- ==================== CPU Section ==================== -->
     <template v-if="activeSection === 'cpu'">
-      <div :class="showUndervoltCard ? 'grid-2' : 'stack'">
+      <div :class="showUndervoltSection ? 'grid-2' : 'stack'">
         <!-- CPU Power Limits & Frequency & EPP -->
         <div class="card stack">
           <div class="card-header">
@@ -379,7 +390,7 @@ defineExpose({
           </div>
         </div>
 
-        <!-- CPU Voltage Offset (Only shown if supported or mock) -->
+        <!-- CPU Voltage Offset (Only shown if supported or mock; locked reason card otherwise) -->
         <div v-if="showUndervoltCard" class="card stack">
           <div class="card-header">
             <div>
@@ -431,6 +442,22 @@ defineExpose({
             />
           </div>
         </div>
+
+        <div v-else-if="state.cpu_oc.undervolt_lock_reason" class="card stack">
+          <div class="card-header">
+            <div>
+              <div class="card-title">CPU 电压偏移（降压控温）</div>
+              <div class="card-sub">当前固件已锁定电压偏移接口</div>
+            </div>
+            <span class="badge warn">已锁定</span>
+          </div>
+          <div class="callout warn">
+            <strong>硬件限制说明：</strong>{{ state.cpu_oc.undervolt_lock_reason }}
+          </div>
+          <div class="card-sub">
+            仍可通过左侧功耗墙（PL1 / PL2）、主频上限与能效调度倾向（EPP）调节性能释放与温度表现。
+          </div>
+        </div>
       </div>
     </template>
 
@@ -469,18 +496,18 @@ defineExpose({
             {{ state.gpu_oc.power_w.toFixed(1) }}<span class="metric-unit">W</span>
           </div>
           <div class="card-sub" style="margin-top: 4px;">
-            当前上限 {{ state.gpu_oc.current_power_limit_w }}W（默认 {{ state.gpu_oc.default_power_limit_w }}W）
+            当前上限 {{ state.gpu_oc.current_power_limit_w }}W（默认 {{ state.gpu_oc.default_power_limit_w }}W<template v-if="state.gpu_oc.max_power_limit_w > 0"> · 最大 {{ state.gpu_oc.max_power_limit_w }}W</template>）
           </div>
         </div>
       </div>
 
-      <div class="grid-2">
+      <div :class="state.gpu_oc.dynamic_boost_supported ? 'grid-2' : 'stack'">
         <!-- Core & VRAM Offset -->
         <div class="card stack">
           <div class="card-header">
             <div>
               <div class="card-title">独立显卡频率偏移</div>
-              <div class="card-sub">{{ state.gpu_oc.gpu_name }} · 驱动 {{ state.gpu_oc.driver_version }}</div>
+              <div class="card-sub">{{ state.gpu_oc.gpu_name || '未检测到独显' }} · 驱动 {{ state.gpu_oc.driver_version || '未知' }}</div>
             </div>
             <span class="badge" :class="state.gpu_oc.oc_supported ? 'ok' : 'warn'">
               {{ state.gpu_oc.oc_supported ? '支持超频' : '暂不支持' }}
@@ -488,7 +515,9 @@ defineExpose({
           </div>
 
           <div v-if="!state.gpu_oc.oc_supported" class="callout">
-            当前显卡驱动或后端暂未开放频率偏移接口，仍可使用右侧的满血功耗诊断工具。
+            {{ state.gpu_oc.dynamic_boost_supported
+              ? '当前显卡驱动或后端暂未开放频率偏移接口，仍可使用右侧的满血功耗诊断工具。'
+              : '当前显卡驱动或后端暂未开放频率偏移接口。' }}
           </div>
 
           <div>
@@ -530,7 +559,7 @@ defineExpose({
         </div>
 
         <!-- Dynamic Boost Diagnosis & Fix -->
-        <div class="card stack">
+        <div v-if="state.gpu_oc.dynamic_boost_supported" class="card stack">
           <div class="card-header">
             <div>
               <div class="card-title">Dynamic Boost 满血功耗诊断</div>

@@ -264,9 +264,16 @@ impl AcpiIoctlBackend {
         req.in_buf[..n].copy_from_slice(&payload[..n]);
         let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_SET_BUF_EX, &mut req as *mut _) };
         if ret < 0 {
-            let ret2 = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_SET_BUF, &mut req as *mut _) };
-            if ret2 < 0 {
-                bail!("SET_BUF({command}) ioctl failed: {}", std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            // Only fall back to legacy IOC_SET_BUF if the kernel module doesn't recognize IOC_SET_BUF_EX;
+            // preserve real firmware errors such as EOPNOTSUPP (0x80000002) and EIO (0xFFFFFFFF).
+            if matches!(err.raw_os_error(), Some(libc::ENOTTY) | Some(libc::ENOSYS)) {
+                let ret2 = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_SET_BUF, &mut req as *mut _) };
+                if ret2 < 0 {
+                    bail!("SET_BUF({command}) ioctl failed: {}", std::io::Error::last_os_error());
+                }
+            } else {
+                bail!("SET_BUF_EX({command}) ioctl failed: {err}");
             }
         }
         Ok(req.out_buf)
@@ -283,14 +290,41 @@ impl AcpiIoctlBackend {
         let ev: ColorfulFnEvent = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const _) };
         Ok(ev)
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(write_guard_active: bool, write_guard_reason: impl Into<String>) -> Self {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null for test backend");
+        Self {
+            file,
+            info: ColorfulDriverInfo::default(),
+            write_guard_active,
+            write_guard_reason: write_guard_reason.into(),
+        }
+    }
 }
 
-/// Sync Linux standard ACPI platform_profile if kernel exposes it
-pub fn sync_linux_platform_profile(mode: PowerMode) {
+/// Sync Linux standard ACPI platform_profile if kernel exposes it.
+/// Returns `None` if `/sys/firmware/acpi/platform_profile` does not exist on this system,
+/// `Some(true)` if write and readback match the requested profile, or `Some(false)` otherwise.
+pub fn sync_linux_platform_profile(mode: PowerMode) -> Option<bool> {
     let p = Path::new("/sys/firmware/acpi/platform_profile");
-    if p.exists() {
-        if let Err(e) = std::fs::write(p, mode.to_platform_profile()) {
-            warn!("Could not update platform_profile: {e}");
+    if !p.exists() {
+        return None;
+    }
+    let target = mode.to_platform_profile();
+    if let Err(e) = std::fs::write(p, target) {
+        warn!("Could not update platform_profile to '{target}': {e}");
+        return Some(false);
+    }
+    match std::fs::read_to_string(p) {
+        Ok(rb) => Some(rb.trim() == target),
+        Err(e) => {
+            warn!("Could not read back platform_profile: {e}");
+            Some(false)
         }
     }
 }

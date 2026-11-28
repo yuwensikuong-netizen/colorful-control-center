@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-11-28
+
+### 真机审计全面加固与可靠性升级 / Hardware Truthfulness, Security Hardening & Reliability
+
+- **GPU MUX 1-based 协议与跨重启校验**：
+  - `GpuMuxMode` 统一为 1-based 枚举（`1=Integrated` / `2=Discrete` / `3=MsHybrid` / `4=Dds`），严格对齐 DSDT `PK04(0x15/0x16)`，移除不存在的 `CMD 121 sub 11` 回退及静默回退解析。
+  - 启动时探测 `supported_mux_modes` 与 `prime-select` 图形栈状态，界面按固件支持列表门控（不支持模式置灰禁用并标明固件不支持）；切换时仅持久化 `pending_gpu_mux_mode` 与 `boot_id`，不再提前改写当前生效模式。
+  - 下次开机自动对账真实硬件模式，若重启后未生效则清除 `pending` 并上报清晰 `gpu_mux_error` 告警横幅。
+- **Polkit / D-Bus / udev 安全加固与本地提权根除**：
+  - 新增 `com.colorful.controlcenter.policy` 分级策略：`com.colorful.controlcenter.manage` 为 `allow_active=yes`，`com.colorful.controlcenter.overclock` 为 `allow_active=auth_admin_keep`（`allow_inactive=no`、`allow_any=no`）；守护进程全部写接口在内部通过 D-Bus 发送者 UID 查询与 Polkit `CheckAuthorization` 分级鉴权，非活跃/远程/调用失败均 `fail-closed` 拒绝（`AccessDenied`）。
+  - 收紧 D-Bus 策略 `com.colorful.ControlCenter.conf`：在 `context="default"` 下禁止非 `root` 抢占 `com.colorful.ControlCenter` 服务名并仅允许接口通信进入守护进程入口，移除废弃的 `at_console="true"` 块，写操作权限统一由守护进程内部 UID + Polkit 鉴权把关。
+  - **消除 root `sh -c` 提权路径**：`Flexikey` 的 `LaunchApp` 动作从守护进程解耦为 D-Bus `LaunchAppRequested(target_uid, command)` 信号，仅向活跃本地图形会话 UID 投递；桌面客户端校验 D-Bus 服务 owner 并核对本机 UID 一致后以当前普通用户身份执行。
+  - 收口内核字符设备与 `udev` 规则：`/dev/colorful_clevo`、`/dev/uinput` 及 ITE RGB `hidraw` 设备统一收紧为 `0600 root:root`，彻底阻断 `plugdev`/`input` 组绕过守护进程直写 EC/注入按键。
+- **诚实硬件读回校验与协议修正**：
+  - 内核驱动 `clevo_eval_dsm` / `clevo_eval_wmi_int` 拦截 `0x80000002`（`-EOPNOTSUPP`）与 `0xFFFFFFFF`（`-EIO`）；全局消除写后吞错虚报 `verified: true`，无硬件读回能力的接口如实返回 `verified: false` 及原因。
+  - `Silent` 风扇档位按 `support_silent_fan` 能力门控；`CMD 118` 避峰节能修正为 4 步编码（`0x01..0x04`）避免破坏 FlexiCharger；`CMD 79` 电源档映射与 DSDT 对齐。
+  - `cpu_oc` 补齐 `intel-rapl-mmio:0` 与 `intel-rapl:0` 双域同步与校验，尊重硬件固件上限；`gpu_oc` 通过 NVML `PowerManagementLimitConstraints` 读取真实 `max_power_limit_w`（140W），动态探测 OC 与 `nvidia-powerd` 支持度并在写失败时保持内存态不被污染。
+  - 电池信息支持 SBS 制造日期解码与循环次数真实性判定（固件返回 `0`/未知时展示「固件未提供」）。
+- **全量持久化恢复、并发解耦与会话探测**：
+  - `restore_persisted_state` 按「电源模式 → 风扇模式/偏移/曲线/防尘 → 键盘灯 → 充电限制(含显式关闭) → 避峰节能 → CPU 调优 → GPU 偏移 → 外设开关与低刷新率」顺序完整恢复，避免电源模式覆盖自定义调优。
+  - 外部命令（`xrandr`/`wlr-randr`/`kscreen-doctor`/`xinput`/`rfkill`/`nvidia-settings`/`systemctl`）与 `flexikey` 启停移出全局 `Mutex`；`flexikey` 改用 `libc::poll` 与独立可中断宏回放线程；通过 `loginctl` 动态探测活跃 X11/Wayland 会话并在登录后自动补同步。
+  - 守护进程新增 `SIGINT` + `SIGTERM` 优雅退出，退出前恢复电池校准 `AC_OFF=0` 并清理 `flexikey`。
+- **桌面信号实时联动、暗色控件与打包统一**：
+  - 新增 `StateChanged` D-Bus 信号，打通后端 → Tauri 托盘 `CheckMenuItem` → Vue 界面的实时同步；场景切换双向管理高/低刷新率。
+  - `KeyboardLedView` 移除原生 `<input type="color">`，替换为纯 CSS 暗色自定义选色面板；`colorful-cc-ctl` 拒绝非法参数并严格检查 `ok`。
+  - 统一 `install.sh`、`.deb` 与 `PKGBUILD` 的 systemd unit 安装路径至 `/usr/lib/systemd/system/colorful-ccd.service`（自动清理旧 `/etc/systemd/system/colorful-ccd.service` 普通文件），同步安装 Polkit 策略并补全运行时依赖声明。
+- **单实例保护、开机自启与平滑升级**：
+  - 新增基于 `flock` + Unix Domain Socket 的单实例守护（重复启动自动唤醒已有窗口，彻底根治重复托盘图标堆积）。
+  - 新增 `--minimized` 静默驻留托盘启动模式与首页「开机自启并驻留托盘」快捷开关（原子覆盖 `$XDG_CONFIG_HOME/autostart/`）。
+  - 修复 Debian `prerm` / `postinst` 升级生命周期（升级时不误拆 DKMS/systemd，温和结束旧 GUI 进程）；全局数值输入框统一接入 `clampInt` 防空值报错。
+
 ## [1.1.1] - 2026-11-27
 
 ### 体验重构与专项修复 / UX Overhaul & Fixes
